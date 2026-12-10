@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -10,9 +12,12 @@ from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from pydantic import BaseModel, Field
 
+from app.core.logging_system import LOG_MANAGER, get_logger, log_event
 from app.models.ir import MigrationRequest, Vendor
 from app.services.exporter import build_session_zip_bundle, render_session_markdown
 from app.services.hub_manager import HubManager
+
+_fe_logger = get_logger("frontend")
 
 
 class SaveMemoryBody(BaseModel):
@@ -48,6 +53,18 @@ class UpdatePreferencesBody(BaseModel):
 class BroadcastInstructionsBody(BaseModel):
     content: str
     target_vendors: list[Vendor] = Field(min_length=1)
+
+
+class SetLogLevelBody(BaseModel):
+    level: str
+
+
+class ClientLogBody(BaseModel):
+    level: str = "ERROR"
+    event: str = "frontend.error"
+    message: str
+    stack: str = ""
+    context: dict[str, Any] = Field(default_factory=dict)
 
 
 def create_api_router(hub: HubManager) -> APIRouter:
@@ -289,5 +306,83 @@ def create_api_router(hub: HubManager) -> APIRouter:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # -----------------------------------------------------------------
+    # Logging, Live Tail & Sanitized Diagnostic Bundle Export
+    # -----------------------------------------------------------------
+    @router.get("/system/logs")
+    def query_system_logs(
+        level: str | None = Query(default=None),
+        logger_prefix: str | None = Query(default=None),
+        vendor: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        trace_id: str | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=1000),
+        source: str = Query(default="memory", pattern="^(memory|file)$"),
+    ) -> dict[str, Any]:
+        entries = LOG_MANAGER.query_logs(
+            level=level,
+            logger_prefix=logger_prefix,
+            vendor=vendor,
+            search=q,
+            trace_id=trace_id,
+            limit=limit,
+            source=source,
+        )
+        return {
+            "stats": LOG_MANAGER.get_stats(),
+            "entries": entries,
+        }
+
+    @router.post("/system/logs/level")
+    def change_log_level(body: SetLogLevelBody) -> dict[str, Any]:
+        try:
+            new_lvl = LOG_MANAGER.set_level(body.level)
+            return {"ok": True, "level": new_lvl, "stats": LOG_MANAGER.get_stats()}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.post("/system/logs/clear")
+    def clear_memory_logs() -> dict[str, Any]:
+        LOG_MANAGER.ring_handler.clear()
+        return {"ok": True, "stats": LOG_MANAGER.get_stats()}
+
+    @router.post("/system/logs/client")
+    def ingest_client_log(body: ClientLogBody) -> dict[str, Any]:
+        lvl_map = {
+            "DEBUG": logging.DEBUG,
+            "INFO": logging.INFO,
+            "WARNING": logging.WARNING,
+            "WARN": logging.WARNING,
+            "ERROR": logging.ERROR,
+        }
+        lvl = lvl_map.get(body.level.upper().strip(), logging.ERROR)
+        log_event(
+            _fe_logger,
+            lvl,
+            body.message[:2000],
+            event=body.event[:120] or "frontend.log",
+            context=body.context,
+            stack_trace=body.stack[:8000],
+        )
+        return {"ok": True}
+
+    @router.get("/system/logs/export")
+    def export_diagnostic_bundle() -> Response:
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        zip_bytes = LOG_MANAGER.build_diagnostic_zip(
+            extra_json_files={
+                "system_status.json": hub.get_system_status(),
+                "schema_health.json": hub.get_schema_health(),
+                "recent_migrations.json": hub.db.list_migrations()[:50],
+            }
+        )
+        return Response(
+            zip_bytes,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="agenthub_diagnostics_{stamp}.zip"'
+            },
+        )
 
     return router

@@ -9,12 +9,18 @@ Provides clean extension contracts for future evolution:
 
 from __future__ import annotations
 
+import logging
 import threading
+import time
 from abc import ABC, abstractmethod
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Callable
 from pydantic import BaseModel, Field
+
+from app.core.logging_system import get_logger, log_event
+
+_cmd_logger = get_logger("command_bus")
 
 
 class PlanTier(StrEnum):
@@ -130,16 +136,40 @@ class ActionCommandBus:
         self._handlers[action] = handler
 
     def dispatch(self, envelope: RemoteCommandEnvelope) -> Any:
+        t0 = time.perf_counter()
         if envelope.origin == "remote_mobile" and not self.entitlements.has_feature(
             CloudFeature.REMOTE_MOBILE_DISPATCH
         ):
+            log_event(
+                _cmd_logger,
+                logging.WARNING,
+                f"拦截未授权的移动端远程指令: {envelope.action}",
+                event="command_bus.blocked_entitlement",
+                context={"command_id": envelope.command_id, "action": envelope.action, "origin": envelope.origin},
+            )
             raise PermissionError("远程移动端操控需要启用云协同订阅权限 (REMOTE_MOBILE_DISPATCH)。")
 
         handler = self._handlers.get(envelope.action)
         if handler is None:
+            log_event(
+                _cmd_logger,
+                logging.WARNING,
+                f"收到未知指令动作: {envelope.action}",
+                event="command_bus.unknown_action",
+                context={"command_id": envelope.command_id, "origin": envelope.origin},
+            )
             raise ValueError(f"未知的指令动作: {envelope.action}")
 
         result = handler(envelope.payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        log_event(
+            _cmd_logger,
+            logging.INFO,
+            f"指令执行成功: {envelope.action} (origin={envelope.origin})",
+            event="command_bus.executed",
+            duration_ms=elapsed_ms,
+            context={"command_id": envelope.command_id, "action": envelope.action, "origin": envelope.origin},
+        )
         with self._lock:
             self._audit_log.append(
                 {
@@ -147,6 +177,7 @@ class ActionCommandBus:
                     "action": envelope.action,
                     "origin": envelope.origin,
                     "requested_at": envelope.requested_at,
+                    "duration_ms": round(elapsed_ms, 2),
                     "status": "ok",
                 }
             )

@@ -41,14 +41,29 @@ def _ensure_frontend_deps(npm_cmd: str, env: dict[str, str]) -> None:
     subprocess.run([npm_cmd, "install", "--no-audit", "--no-fund"], cwd=str(FRONTEND_DIR), env=env, check=True)
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
 def main() -> None:
     load_local_dotenv()
+
+    default_mode = os.environ.get("AGENTHUB_DEV_MODE", "desktop").strip().lower()
+    if default_mode not in ("desktop", "browser", "headless"):
+        default_mode = "desktop"
+    env_backend_reload = _env_bool("AGENTHUB_BACKEND_RELOAD", True)
+    env_devtools = _env_bool("AGENTHUB_DEVTOOLS", False)
+    log_level = os.environ.get("AGENTHUB_LOG_LEVEL", "INFO").strip().upper() or "INFO"
+    log_dir_disp = os.environ.get("AGENTHUB_LOG_DIR", str(_REPO_ROOT / "logs")).strip()
 
     parser = argparse.ArgumentParser(description="AgentHub Unified Local Dev Launcher (Backend + Frontend HMR)")
     parser.add_argument(
         "--mode",
         choices=["desktop", "browser", "headless"],
-        default="desktop",
+        default=default_mode,
         help="desktop: 原生桌面窗口(默认) | browser: 浏览器打开 | headless: 仅启动前后端热加载服务",
     )
     parser.add_argument(
@@ -65,6 +80,9 @@ def main() -> None:
     parser.add_argument("--devtools", action="store_true", help="Open WebView DevTools inspector on startup")
     parser.add_argument("--smoke-test", action="store_true", help="Verify dual hot-reload startup & proxy, then exit")
     args = parser.parse_args()
+
+    use_backend_reload = env_backend_reload and not args.no_backend_reload
+    use_devtools = env_devtools or args.devtools
 
     need_webview = args.mode == "desktop" and not args.smoke_test
     tc = resolve_toolchain(require_webview=need_webview)
@@ -98,11 +116,13 @@ def main() -> None:
     print(" AgentHub Local Dev Supervisor (前后端联动双热加载模式)", flush=True)
     print(f" Python Env   : {tc.python_exe}", flush=True)
     print(f" Node.js      : {tc.node_exe}", flush=True)
-    print(f" Backend API  : {api_origin}  (FastAPI hot-reload={'OFF' if args.no_backend_reload else 'ON'})", flush=True)
+    print(f" Backend API  : {api_origin}  (FastAPI hot-reload={'ON' if use_backend_reload else 'OFF'})", flush=True)
     print(f" Frontend HMR : {vite_origin}  (Vite React Fast Refresh ON)", flush=True)
+    print(f" Logging      : level={log_level}  dir={log_dir_disp}", flush=True)
     print("============================================================", flush=True)
 
     try:
+        uvicorn_log_lvl = log_level.lower() if log_level.lower() in ("debug", "info", "warning", "error") else "info"
         uvicorn_cmd = [
             str(tc.python_exe),
             "-m",
@@ -112,8 +132,10 @@ def main() -> None:
             "127.0.0.1",
             "--port",
             str(backend_port),
+            "--log-level",
+            uvicorn_log_lvl,
         ]
-        if not args.no_backend_reload:
+        if use_backend_reload:
             uvicorn_cmd.extend(["--reload", "--reload-dir", str(BACKEND_DIR / "app")])
 
         supervisor.spawn(
@@ -164,7 +186,7 @@ def main() -> None:
                 text_select=True,
             )
             window.events.closed += supervisor.shutdown_all
-            webview.start(debug=args.devtools)
+            webview.start(debug=use_devtools)
         elif args.mode == "browser":
             webbrowser.open(vite_origin)
             print(f"[LOCAL] 已在浏览器打开 {vite_origin}，按 Ctrl+C 停止前后端服务。", flush=True)

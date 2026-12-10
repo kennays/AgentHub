@@ -10,11 +10,16 @@ Protects AgentHub when Codex, Claude Code, or Antigravity upgrade versions and i
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+
+from app.core.logging_system import get_logger, log_event
+
+_drift_logger = get_logger("schema_drift")
 
 
 @dataclass
@@ -61,6 +66,7 @@ class SchemaDriftRegistry:
         source_hint: str = "",
     ) -> None:
         key = (vendor, component, kind, identifier)
+        is_new = False
         with self._lock:
             existing = self._notices.get(key)
             if existing is not None:
@@ -69,6 +75,7 @@ class SchemaDriftRegistry:
                     merged = sorted(set(existing.sample_keys) | set(sample_keys))[:20]
                     existing.sample_keys = merged
             else:
+                is_new = True
                 self._notices[key] = SchemaDriftNotice(
                     vendor=vendor,
                     component=component,
@@ -77,6 +84,21 @@ class SchemaDriftRegistry:
                     sample_keys=sorted(set(sample_keys or []))[:20],
                     source_hint=source_hint,
                 )
+        if is_new:
+            log_event(
+                _drift_logger,
+                logging.INFO,
+                f"观测到厂商新增/扩展字段特征 [{vendor}] {component} -> {kind}:{identifier} (已无损透传保留)",
+                event="schema.drift_detected",
+                vendor=vendor,
+                context={
+                    "component": component,
+                    "kind": kind,
+                    "identifier": identifier,
+                    "sample_keys": sorted(set(sample_keys or []))[:20],
+                    "source_hint": source_hint,
+                },
+            )
 
     def list_notices(self, vendor: str | None = None) -> list[dict[str, Any]]:
         with self._lock:

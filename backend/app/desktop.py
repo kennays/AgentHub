@@ -8,6 +8,7 @@ inside a native Win32 desktop window without browser chrome.
 from __future__ import annotations
 
 import argparse
+import logging
 import socket
 import time
 import threading
@@ -15,7 +16,10 @@ import urllib.request
 import uvicorn
 import webview
 
+from app.core.logging_system import get_logger, log_event, setup_logging
 from app.main import FRONTEND_DIST_DIR, app
+
+_desk_logger = get_logger("desktop.shell")
 
 
 def _find_free_port(preferred: int = 8765) -> int:
@@ -47,8 +51,16 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    setup_logging()
     port = _find_free_port(args.port)
     api_base = f"http://127.0.0.1:{port}"
+    log_event(
+        _desk_logger,
+        logging.INFO,
+        f"正在启动原生桌面窗口壳 (api={api_base}, dev_url={args.dev_url or 'embedded'})",
+        event="desktop.starting",
+        context={"port": port, "dev_url": args.dev_url},
+    )
 
     server_cfg = uvicorn.Config(app=app, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(server_cfg)
@@ -73,6 +85,7 @@ def main() -> None:
     )
 
     def _on_closed() -> None:
+        log_event(_desk_logger, logging.INFO, "原生桌面窗口已关闭，正在停止内置服务", event="desktop.closed")
         server.should_exit = True
 
     window.events.closed += _on_closed

@@ -221,4 +221,42 @@ export interface SystemStatus {
   detected_paths: Record<string, string>;
   path_mappings: Array<{ id?: number; label: string; remote_prefix: string; local_prefix: string }>;
   recent_commands: Array<{ command_id: string; action: string; origin: string; requested_at: string; status: string }>;
+  logging?: LogStats;
+}
+
+export type LogLevel = "DEBUG" | "INFO" | "WARNING" | "ERROR";
+
+export interface LogFileMeta {
+  name: string;
+  path: string;
+  size_bytes: number;
+  updated_at: string;
+}
+
+export interface LogStats {
+  level: LogLevel;
+  log_dir: string;
+  counts: Record<string, number>;
+  files: LogFileMeta[];
+}
+
+export interface LogEntry {
+  seq?: number;
+  timestamp: string;
+  level: string;
+  logger: string;
+  event: string;
+  message: string;
+  trace_id: string;
+  vendor: string;
+  surface: string;
+  duration_ms?: number | null;
+  module: string;
+  context: Record<string, unknown>;
+  exception?: string | null;
+}
+
+export interface LogQueryResponse {
+  stats: LogStats;
+  entries: LogEntry[];
 }

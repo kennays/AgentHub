@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import os
 import platform
-import signal
 import subprocess
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+import logging
 from pathlib import Path
+
+_DEFAULT_SUPERVISOR_LOG_DIR = Path(__file__).resolve().parents[1] / "logs"
 
 
 @dataclass
@@ -25,11 +29,38 @@ class ManagedProcess:
 
 
 class ProcessSupervisor:
-    def __init__(self) -> None:
+    def __init__(self, log_dir: Path | None = None) -> None:
         self._procs: list[ManagedProcess] = []
         self._lock = threading.Lock()
         self._stopping = False
         self._is_win = platform.system().lower() == "windows"
+        target_dir = (
+            log_dir
+            or Path(os.environ.get("AGENTHUB_LOG_DIR", "") or _DEFAULT_SUPERVISOR_LOG_DIR)
+        ).expanduser().resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        self._sup_logger = logging.getLogger("agenthub_local_supervisor")
+        self._sup_logger.setLevel(logging.INFO)
+        self._sup_logger.propagate = False
+        if not self._sup_logger.handlers:
+            fh = RotatingFileHandler(
+                target_dir / "supervisor.log",
+                maxBytes=5 * 1024 * 1024,
+                backupCount=3,
+                encoding="utf-8",
+                delay=True,
+            )
+            fh.setFormatter(logging.Formatter("%(message)s"))
+            self._sup_logger.addHandler(fh)
+
+    def log_line(self, prefix: str, message: str) -> None:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        formatted = f"[{prefix}] {message}"
+        print(formatted, flush=True)
+        try:
+            self._sup_logger.info(f"{ts} {formatted}")
+        except Exception:
+            pass
 
     def spawn(
         self,
@@ -73,7 +104,7 @@ class ProcessSupervisor:
             for line in stream:
                 s = line.rstrip("\r\n")
                 if s:
-                    print(f"[{mp.prefix}] {s}", flush=True)
+                    self.log_line(mp.prefix, s)
         except Exception:
             pass
 
@@ -90,7 +121,7 @@ class ProcessSupervisor:
                 req = urllib.request.Request(url, headers={"Accept": "*/*"})
                 with urllib.request.urlopen(req, timeout=0.8) as resp:
                     if resp.status < 500:
-                        print(f"[LOCAL] {label} 已就绪 -> {url}", flush=True)
+                        self.log_line("LOCAL", f"{label} 已就绪 -> {url}")
                         return
             except Exception:
                 time.sleep(0.18)
@@ -106,7 +137,7 @@ class ProcessSupervisor:
         for mp in targets:
             if mp.popen.poll() is not None:
                 continue
-            print(f"[LOCAL] 正在停止 {mp.name} (PID={mp.popen.pid}) ...", flush=True)
+            self.log_line("LOCAL", f"正在停止 {mp.name} (PID={mp.popen.pid}) ...")
             if self._is_win:
                 # Kill entire Windows process tree (cmd.exe -> node.exe -> esbuild.exe / uvicorn reloader -> worker)
                 subprocess.run(

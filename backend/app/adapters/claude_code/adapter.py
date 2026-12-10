@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from app.adapters.base import ComposedAgentAdapter
+from app.core.logging_system import get_logger, log_event
+
+_logger = get_logger("adapter.claude")
 from app.adapters.claude_code.cli_surface import ClaudeCliSurface
 from app.adapters.claude_code.config_store import ClaudeConfigStore
 from app.adapters.claude_code.core import (
@@ -58,7 +62,15 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
                 sess = self._parse_one(path)
                 if sess is not None:
                     sessions.append(sess)
-            except Exception:
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.WARNING,
+                    f"跳过解析异常的 Claude 会话文件 {path.name}: {exc}",
+                    event="adapter.session_parse_skipped",
+                    vendor="claude",
+                    context={"file": str(path), "error": str(exc)},
+                )
                 continue
         sessions.sort(key=lambda s: s.updated_at or s.created_at or "", reverse=True)
         return sessions
@@ -95,6 +107,16 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
         if request.target_surface in (TargetSurface.BOTH, TargetSurface.CLI):
             self.cli_surface.append_cli_history(target_home, prepared)
             synced.append("cli")
+
+        log_event(
+            _logger,
+            logging.INFO,
+            f"Claude Code 端面分发写入完成: {prepared.target_id[:12]} -> {synced}",
+            event="adapter.surface_write_done",
+            vendor="claude",
+            surface=request.target_surface.value,
+            context={"target_id": prepared.target_id, "synced": synced, "out_path": str(out_path)},
+        )
 
         return MigrationResult(
             source_vendor=source_session.vendor,

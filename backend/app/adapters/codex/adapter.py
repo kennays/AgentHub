@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from pathlib import Path
 from typing import Any
 
 from app.adapters.base import ComposedAgentAdapter
+from app.core.logging_system import get_logger, log_event
+
+_logger = get_logger("adapter.codex")
 from app.adapters.codex.cli_surface import CodexCliSurface
 from app.adapters.codex.config_store import CodexConfigStore
 from app.adapters.codex.core import (
@@ -54,7 +58,15 @@ class CodexAdapter(ComposedAgentAdapter):
                 sess = self._load_one(tid, catalog=catalog, jsonl_map=jsonl_map, sqlite_ids=sqlite_ids)
                 if sess and sess.event_count > 0:
                     out.append(sess)
-            except Exception:
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.WARNING,
+                    f"跳过解析异常的 Codex 会话 {tid}: {exc}",
+                    event="adapter.session_parse_skipped",
+                    vendor="codex",
+                    context={"session_id": tid, "error": str(exc)},
+                )
                 continue
         out.sort(key=lambda s: s.updated_at or s.created_at or "", reverse=True)
         return out
@@ -120,6 +132,16 @@ class CodexAdapter(ComposedAgentAdapter):
         if request.target_surface in (TargetSurface.BOTH, TargetSurface.CLI):
             self.cli_surface.append_cli_index(target_home, prepared)
             synced.append("cli")
+
+        log_event(
+            _logger,
+            logging.INFO,
+            f"Codex 端面分发写入完成: {prepared.target_id[:12]} -> {synced}",
+            event="adapter.surface_write_done",
+            vendor="codex",
+            surface=request.target_surface.value,
+            context={"target_id": prepared.target_id, "synced": synced, "out_path": str(out_path)},
+        )
 
         return MigrationResult(
             source_vendor=source_session.vendor,

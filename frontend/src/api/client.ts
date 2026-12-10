@@ -4,7 +4,11 @@
  * desktop local mode, separated Vite dev mode, or future remote/cloud gateway mode.
  */
 
+import { generateClientTraceId } from "./logger";
 import type {
+  LogLevel,
+  LogQueryResponse,
+  LogStats,
   McpServerItem,
   MemoryItem,
   MigrationRequest,
@@ -23,13 +27,16 @@ import type {
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || "";
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const reqTraceId = generateClientTraceId();
   const res = await fetch(`${API_BASE}${path}`, {
     headers: {
       "Content-Type": "application/json",
+      "X-Request-ID": reqTraceId,
       ...(init?.headers || {}),
     },
     ...init,
   });
+  const echoedTrace = res.headers.get("X-Request-ID") || reqTraceId;
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
@@ -38,7 +45,7 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     } catch {
       // ignore
     }
-    throw new Error(detail);
+    throw new Error(`${detail} [trace:${echoedTrace}]`);
   }
   return res.json() as Promise<T>;
 }
@@ -162,4 +169,37 @@ export const hubApi = {
       method: "POST",
       body: JSON.stringify(mappings),
     }),
+
+  getLogs: (params: {
+    level?: string;
+    logger_prefix?: string;
+    vendor?: string;
+    q?: string;
+    trace_id?: string;
+    limit?: number;
+    source?: "memory" | "file";
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.level && params.level !== "ALL") sp.set("level", params.level);
+    if (params.logger_prefix) sp.set("logger_prefix", params.logger_prefix);
+    if (params.vendor && params.vendor !== "all") sp.set("vendor", params.vendor);
+    if (params.q) sp.set("q", params.q);
+    if (params.trace_id) sp.set("trace_id", params.trace_id);
+    if (params.limit) sp.set("limit", String(params.limit));
+    if (params.source) sp.set("source", params.source);
+    return requestJson<LogQueryResponse>(`/api/system/logs?${sp.toString()}`);
+  },
+
+  setLogLevel: (level: LogLevel) =>
+    requestJson<{ ok: boolean; level: LogLevel; stats: LogStats }>("/api/system/logs/level", {
+      method: "POST",
+      body: JSON.stringify({ level }),
+    }),
+
+  clearLogs: () =>
+    requestJson<{ ok: boolean; stats: LogStats }>("/api/system/logs/clear", {
+      method: "POST",
+    }),
+
+  diagnosticExportUrl: () => `${API_BASE}/api/system/logs/export`,
 };

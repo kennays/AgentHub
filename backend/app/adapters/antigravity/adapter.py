@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
 from app.adapters.antigravity.cli_surface import AntigravityCliSurface
+from app.core.logging_system import get_logger, log_event
+
+_logger = get_logger("adapter.antigravity")
 from app.adapters.antigravity.config_store import AntigravityConfigStore
 from app.adapters.antigravity.core import (
     TRAJECTORY_SOURCE_CLI,
@@ -63,7 +67,15 @@ class AntigravityAdapter(ComposedAgentAdapter):
                 sess = self._load_one(cid, known_projects=known_projects)
                 if sess and sess.event_count > 0:
                     sessions.append(sess)
-            except Exception:
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.WARNING,
+                    f"跳过解析异常的 Antigravity 会话 {cid}: {exc}",
+                    event="adapter.session_parse_skipped",
+                    vendor="antigravity",
+                    context={"session_id": cid, "error": str(exc)},
+                )
                 continue
         sessions.sort(key=lambda s: s.updated_at or s.created_at or "", reverse=True)
         return sessions
@@ -104,6 +116,21 @@ class AntigravityAdapter(ComposedAgentAdapter):
             synced.append("desktop")
         if request.target_surface in (TargetSurface.BOTH, TargetSurface.CLI):
             synced.append("cli")
+
+        log_event(
+            _logger,
+            logging.INFO,
+            f"Antigravity 端面分发写入完成: {prepared.target_id[:12]} -> {synced} (project_id={prepared.project_id})",
+            event="adapter.surface_write_done",
+            vendor="antigravity",
+            surface=request.target_surface.value,
+            context={
+                "target_id": prepared.target_id,
+                "synced": synced,
+                "project_id": prepared.project_id,
+                "db_path": str(conv_db_path),
+            },
+        )
 
         return MigrationResult(
             source_vendor=source_session.vendor,

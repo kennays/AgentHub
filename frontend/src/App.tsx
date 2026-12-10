@@ -5,6 +5,7 @@ import {
   MessageSquare,
   Moon,
   RefreshCw,
+  ScrollText,
   Settings,
   ShieldAlert,
   Sun,
@@ -12,12 +13,13 @@ import {
 import { hubApi } from "./api/client";
 import type { OverviewStats } from "./api/types";
 import { ExtensionsView } from "./views/ExtensionsView";
+import { LogsView } from "./views/LogsView";
 import { MemoriesView } from "./views/MemoriesView";
 import { PreferencesView } from "./views/PreferencesView";
 import { SessionsView } from "./views/SessionsView";
 import { SystemArchView } from "./views/SystemArchView";
 
-type TabId = "sessions" | "memories" | "extensions" | "preferences" | "system";
+type TabId = "sessions" | "memories" | "extensions" | "preferences" | "system" | "logs";
 
 export function App() {
   const [tab, setTab] = useState<TabId>("sessions");
@@ -101,6 +103,13 @@ export function App() {
           >
             <ShieldAlert size={19} />
           </button>
+          <button
+            className={`activity-btn ${tab === "logs" ? "active" : ""}`}
+            title="结构化日志与系统诊断中心 (Trace / 脱敏导出)"
+            onClick={() => setTab("logs")}
+          >
+            <ScrollText size={19} />
+          </button>
 
           <div className="activity-spacer" />
 
@@ -131,6 +140,7 @@ export function App() {
         {tab === "extensions" && <ExtensionsView onToast={showToast} />}
         {tab === "preferences" && <PreferencesView onToast={showToast} />}
         {tab === "system" && <SystemArchView onToast={showToast} />}
+        {tab === "logs" && <LogsView onToast={showToast} />}
       </div>
 
       {/* Bottom IDE Status Bar */}
@@ -146,7 +156,14 @@ export function App() {
             </span>
           )}
         </div>
-        <div style={{ display: "flex", gap: 14 }}>
+        <div style={{ display: "flex", gap: 14, alignItems: "center" }}>
+          <span
+            style={{ cursor: "pointer", textDecoration: "underline" }}
+            title="打开结构化日志与诊断中心"
+            onClick={() => setTab("logs")}
+          >
+            📋 日志与诊断中心
+          </span>
           <span>UI: React + Vite (SessionView Theme · {theme})</span>
         </div>
       </footer>

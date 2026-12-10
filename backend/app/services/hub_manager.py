@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import sys
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,6 +21,7 @@ from app.cloud.seams import (
     NoopCloudSyncTransport,
     RemoteCommandEnvelope,
 )
+from app.core.logging_system import LOG_MANAGER, bind_trace_id, get_logger, log_event
 from app.core.schema_tolerant import DRIFT_REGISTRY
 from app.db.hub_db import HubDatabase
 from app.models.ir import (
@@ -85,7 +88,20 @@ class HubManager:
                 )
             )
 
+        self._logger = get_logger("hub")
         self._register_commands()
+        log_event(
+            self._logger,
+            logging.INFO,
+            "HubManager 核心管理器已就绪",
+            event="hub.initialized",
+            context={
+                "os": self.platform.os_name,
+                "device_id": self.device_id,
+                "db_path": str(db_path),
+                "vendors": [v.value for v in self.registry.vendors()],
+            },
+        )
 
     def _register_commands(self) -> None:
         """Register all mutations on the unified Command Bus (local UI today + remote/mobile cloud relay later)."""
@@ -154,6 +170,7 @@ class HubManager:
             },
             "path_mappings": self.db.list_path_mappings(),
             "recent_commands": self.command_bus.recent_audit_log()[:20],
+            "logging": LOG_MANAGER.get_stats(),
         }
 
     def get_schema_health(self) -> dict[str, Any]:
@@ -173,14 +190,33 @@ class HubManager:
     # =====================================================================
 
     def reindex_all(self, vendors: list[Vendor] | None = None) -> dict[str, int]:
+        t0 = time.perf_counter()
         counts: dict[str, int] = {}
         targets = vendors or self.registry.vendors()
         for v in targets:
+            vt0 = time.perf_counter()
             bundle = self.registry.get(v)
             full_sessions = bundle.reader.load_all_sessions()
             for full in full_sessions:
                 self.db.upsert_session(full)
             counts[v.value] = len(full_sessions)
+            log_event(
+                self._logger,
+                logging.INFO,
+                f"完成 {v.value} 本地会话扫描，共索引 {len(full_sessions)} 条会话",
+                event="index.vendor_completed",
+                vendor=v.value,
+                duration_ms=(time.perf_counter() - vt0) * 1000.0,
+                context={"indexed_count": len(full_sessions)},
+            )
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"全量会话扫描完成: {counts}",
+            event="index.all_completed",
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            context={"counts": counts},
+        )
         return counts
 
     def search_sessions(
@@ -218,19 +254,53 @@ class HubManager:
         *,
         target_home_override: Path | None = None,
     ) -> MigrationResult:
+        t0 = time.perf_counter()
         if request.source_vendor == request.target_vendor:
+            log_event(
+                self._logger,
+                logging.WARNING,
+                f"拦截同厂商迁移请求: {request.source_vendor.value} -> {request.target_vendor.value}",
+                event="migration.rejected_same_vendor",
+                vendor=request.source_vendor.value,
+                context={"session_id": request.source_session_id},
+            )
             raise ValueError(
                 f"禁止同厂商迁移（{request.source_vendor.value} -> {request.target_vendor.value}）：原生客户端已自带续聊与同步能力，AgentHub 仅做跨厂商对话上下文迁移。"
             )
 
         source_sess = self.get_session(request.source_vendor, request.source_session_id, refresh=True)
         if source_sess is None:
+            log_event(
+                self._logger,
+                logging.WARNING,
+                f"迁移源会话不存在: {request.source_vendor.value}:{request.source_session_id}",
+                event="migration.source_not_found",
+                vendor=request.source_vendor.value,
+            )
             raise ValueError(f"未找到源会话: {request.source_vendor.value}:{request.source_session_id}")
 
         # Apply multi-device workspace path mapping if target_cwd wasn't manually overridden
         if not request.target_cwd and source_sess.project_path:
             mapper = WorkspacePathMapper(self.db.list_path_mappings())
             request.target_cwd = mapper.to_local(source_sess.project_path)
+
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"开始跨厂商迁移: {request.source_vendor.value}:{source_sess.id[:8]} -> {request.target_vendor.value} (surface={request.target_surface.value})",
+            event="migration.started",
+            vendor=request.target_vendor.value,
+            surface=request.target_surface.value,
+            context={
+                "source_vendor": request.source_vendor.value,
+                "source_session_id": source_sess.id,
+                "source_title": source_sess.title,
+                "target_cwd": request.target_cwd,
+                "compaction_strategy": request.compaction_strategy,
+                "preserve_thinking": request.preserve_thinking,
+                "translate_tools": request.translate_tools,
+            },
+        )
 
         target_bundle = self.registry.get(request.target_vendor)
         result = target_bundle.writer.write_migrated_session(
@@ -245,6 +315,26 @@ class HubManager:
             if migrated_loaded:
                 self.db.upsert_session(migrated_loaded)
 
+        lvl = logging.WARNING if result.warnings else logging.INFO
+        log_event(
+            self._logger,
+            lvl,
+            f"跨厂商迁移完成: {request.source_vendor.value} -> {request.target_vendor.value}:{result.target_session_id[:12]} (端面={','.join(result.synced_surfaces)})",
+            event="migration.completed",
+            vendor=request.target_vendor.value,
+            surface=request.target_surface.value,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            context={
+                "target_session_id": result.target_session_id,
+                "target_path": result.target_path,
+                "synced_surfaces": result.synced_surfaces,
+                "events_migrated": result.events_migrated,
+                "thinking_blocks_migrated": result.thinking_blocks_migrated,
+                "tool_calls_translated": result.tool_calls_translated,
+                "compaction_applied": result.compaction_applied,
+                "warnings": result.warnings,
+            },
+        )
         return result
 
     # =====================================================================
@@ -260,10 +350,28 @@ class HubManager:
         return items
 
     def save_memory(self, vendor: Vendor, file_path: str, content: str) -> IRMemoryItem:
-        return self.registry.get(vendor).memories.save_memory(file_path, content)
+        item = self.registry.get(vendor).memories.save_memory(file_path, content)
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"保存本地记忆文件: {file_path}",
+            event="memory.saved",
+            vendor=vendor.value,
+            context={"file_path": file_path, "size_bytes": item.size_bytes},
+        )
+        return item
 
     def delete_memory(self, vendor: Vendor, file_path: str) -> bool:
-        return self.registry.get(vendor).memories.delete_memory(file_path)
+        ok = self.registry.get(vendor).memories.delete_memory(file_path)
+        log_event(
+            self._logger,
+            logging.INFO if ok else logging.WARNING,
+            f"删除本地记忆文件{'成功' if ok else '未生效'}: {file_path}",
+            event="memory.deleted",
+            vendor=vendor.value,
+            context={"file_path": file_path, "ok": ok},
+        )
+        return ok
 
     # =====================================================================
     # Pillar 4: Skills, Plugins & MCP Servers
@@ -285,13 +393,30 @@ class HubManager:
         scope: str = "global",
         project_path: str = "",
     ) -> list[IRSkill]:
-        return [
+        saved = [
             self.registry.get(v).extensions.save_skill(name, content, scope=scope, project_path=project_path)
             for v in target_vendors
         ]
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"分发/保存 Skill '{name}' 至 {[v.value for v in target_vendors]}",
+            event="skill.distributed",
+            context={"name": name, "targets": [v.value for v in target_vendors], "scope": scope},
+        )
+        return saved
 
     def delete_skill(self, vendor: Vendor, skill_md_path: str) -> bool:
-        return self.registry.get(vendor).extensions.delete_skill(skill_md_path)
+        ok = self.registry.get(vendor).extensions.delete_skill(skill_md_path)
+        log_event(
+            self._logger,
+            logging.INFO if ok else logging.WARNING,
+            f"删除 Skill {'成功' if ok else '被拒绝'}: {skill_md_path}",
+            event="skill.deleted",
+            vendor=vendor.value,
+            context={"path": skill_md_path, "ok": ok},
+        )
+        return ok
 
     def list_all_plugins(self, vendor: Vendor | None = None) -> list[IRPlugin]:
         targets = [vendor] if vendor else self.registry.vendors()
@@ -301,7 +426,16 @@ class HubManager:
         return out
 
     def toggle_plugin(self, vendor: Vendor, plugin_name: str, enabled: bool) -> bool:
-        return self.registry.get(vendor).extensions.toggle_plugin(plugin_name, enabled)
+        ok = self.registry.get(vendor).extensions.toggle_plugin(plugin_name, enabled)
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"切换插件状态 {vendor.value}:{plugin_name} -> {'启用' if enabled else '禁用'}",
+            event="plugin.toggled",
+            vendor=vendor.value,
+            context={"plugin": plugin_name, "enabled": enabled, "ok": ok},
+        )
+        return ok
 
     def list_all_mcp_servers(self, vendor: Vendor | None = None) -> list[IRMcpServer]:
         targets = [vendor] if vendor else self.registry.vendors()
@@ -311,10 +445,27 @@ class HubManager:
         return out
 
     def distribute_mcp_server(self, name: str, config: dict[str, Any], target_vendors: list[Vendor]) -> list[IRMcpServer]:
-        return [self.registry.get(v).extensions.upsert_mcp_server(name, config) for v in target_vendors]
+        saved = [self.registry.get(v).extensions.upsert_mcp_server(name, config) for v in target_vendors]
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"分发 MCP Server '{name}' 至 {[v.value for v in target_vendors]}",
+            event="mcp.distributed",
+            context={"name": name, "targets": [v.value for v in target_vendors], "config": config},
+        )
+        return saved
 
     def delete_mcp_server(self, vendor: Vendor, name: str) -> bool:
-        return self.registry.get(vendor).extensions.delete_mcp_server(name)
+        ok = self.registry.get(vendor).extensions.delete_mcp_server(name)
+        log_event(
+            self._logger,
+            logging.INFO if ok else logging.WARNING,
+            f"移除 MCP Server {vendor.value}:{name} ({'成功' if ok else '未找到'})",
+            event="mcp.deleted",
+            vendor=vendor.value,
+            context={"name": name, "ok": ok},
+        )
+        return ok
 
     # =====================================================================
     # Pillar 5: Personal Preferences & Global Instructions Sync
@@ -324,10 +475,27 @@ class HubManager:
         return {v.value: self.registry.get(v).preferences.get_preferences() for v in self.registry.vendors()}
 
     def update_vendor_preferences(self, vendor: Vendor, updates: dict[str, Any]) -> IRVendorPreferences:
-        return self.registry.get(vendor).preferences.update_preferences(updates)
+        res = self.registry.get(vendor).preferences.update_preferences(updates)
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"更新 {vendor.value} 个人偏好配置",
+            event="preferences.updated",
+            vendor=vendor.value,
+            context={"updated_fields": sorted(updates.keys())},
+        )
+        return res
 
     def broadcast_global_instructions(self, content: str, target_vendors: list[Vendor]) -> dict[str, IRVendorPreferences]:
-        return {
+        res = {
             v.value: self.registry.get(v).preferences.update_preferences({"instructions_content": content})
             for v in target_vendors
         }
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"一键广播全局指令至 {[v.value for v in target_vendors]} ({len(content)} 字符)",
+            event="preferences.instructions_broadcast",
+            context={"targets": [v.value for v in target_vendors], "char_len": len(content)},
+        )
+        return res

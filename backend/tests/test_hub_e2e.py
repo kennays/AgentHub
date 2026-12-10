@@ -582,3 +582,98 @@ def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
     companion_ct = Path(res_claude_desk.target_path).parent / res_claude_desk.target_session_id / "custom-title.json"
     assert companion_ct.is_file()
     assert json.loads(companion_ct.read_text(encoding="utf-8"))["sessionId"] == res_claude_desk.target_session_id
+
+
+def test_structured_logging_redaction_trace_and_diagnostic_bundle(tmp_path: Path) -> None:
+    """Verify JSONL/log rotation setup, X-Request-ID correlation, secret redaction, client error ingest, and ZIP export."""
+    import io
+    import logging
+    import zipfile
+    from fastapi.testclient import TestClient
+    from app.core.logging_system import get_logger, log_event
+    from app.main import create_app
+
+    sandbox_logs = tmp_path / "logs_e2e"
+    app = create_app(tmp_path / "log_test.sqlite", auto_index_on_startup=False, log_dir=sandbox_logs)
+    client = TestClient(app)
+
+    # 1. Verify X-Request-ID header echo & correlation
+    custom_tid = "fe_testtrace99"
+    r_status = client.get("/api/system/status", headers={"X-Request-ID": custom_tid})
+    assert r_status.status_code == 200
+    assert r_status.headers.get("X-Request-ID") == custom_tid
+
+    # 2. Emit log containing sensitive secrets & verify automatic redaction across memory + disk!
+    raw_secret_token = "sk-proj-SUPERSECRETKEY998877665544"
+    raw_bearer = "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.topsecretpayload"
+    sec_logger = get_logger("security.test")
+    log_event(
+        sec_logger,
+        logging.WARNING,
+        f"Testing redaction of {raw_secret_token} and {raw_bearer}",
+        event="security.redaction_probe",
+        vendor="codex",
+        context={
+            "api_key": raw_secret_token,
+            "env": {"OPENAI_API_KEY": raw_secret_token},
+            "safe_field": "visible_value",
+        },
+    )
+
+    # 3. Ingest frontend crash via POST /api/system/logs/client
+    r_fe = client.post(
+        "/api/system/logs/client",
+        headers={"X-Request-ID": custom_tid},
+        json={
+            "level": "ERROR",
+            "event": "frontend.react_boundary_crash",
+            "message": f"Component failed with token {raw_secret_token}",
+            "stack": "Error: boom\n  at SessionsView.tsx:42",
+            "context": {"tab": "sessions"},
+        },
+    )
+    assert r_fe.status_code == 200
+
+    # 4. Dynamic runtime log level toggle
+    r_lvl = client.post("/api/system/logs/level", json={"level": "DEBUG"})
+    assert r_lvl.status_code == 200 and r_lvl.json()["level"] == "DEBUG"
+    client.post("/api/system/logs/level", json={"level": "INFO"})
+
+    # 5. Query structured logs via REST API (both memory and disk JSONL)
+    for src_mode in ("memory", "file"):
+        q_resp = client.get(f"/api/system/logs?source={src_mode}&limit=100")
+        assert q_resp.status_code == 200
+        payload_str = q_resp.text
+        assert "SUPERSECRETKEY998877665544" not in payload_str
+        assert "topsecretpayload" not in payload_str
+        assert "***REDACTED***" in payload_str
+        assert "visible_value" in payload_str
+        assert "frontend.react_boundary_crash" in payload_str
+
+    # Verify trace_id filtering isolates correlated events
+    t_resp = client.get(f"/api/system/logs?trace_id={custom_tid}")
+    assert t_resp.status_code == 200
+    t_entries = t_resp.json()["entries"]
+    assert len(t_entries) >= 2
+    assert all(e["trace_id"] == custom_tid for e in t_entries)
+
+    # Verify disk files exist (agenthub.jsonl, agenthub.log, error.log) and contain zero raw secrets
+    for fname in ("agenthub.jsonl", "agenthub.log", "error.log"):
+        fpath = sandbox_logs / fname
+        assert fpath.is_file(), f"Expected log file {fname} to be created"
+        disk_txt = fpath.read_text(encoding="utf-8")
+        assert "SUPERSECRETKEY998877665544" not in disk_txt
+        assert "topsecretpayload" not in disk_txt
+
+    # 6. Verify 1-click sanitized diagnostic ZIP export
+    exp_resp = client.get("/api/system/logs/export")
+    assert exp_resp.status_code == 200
+    assert exp_resp.headers["content-type"] == "application/zip"
+    with zipfile.ZipFile(io.BytesIO(exp_resp.content), "r") as zf:
+        names = set(zf.namelist())
+        assert "logs/agenthub.jsonl" in names
+        assert "logs/error.log" in names
+        assert "diagnostics/system_status.json" in names
+        assert "diagnostics/schema_health.json" in names
+        jsonl_in_zip = zf.read("logs/agenthub.jsonl").decode("utf-8")
+        assert "SUPERSECRETKEY998877665544" not in jsonl_in_zip
