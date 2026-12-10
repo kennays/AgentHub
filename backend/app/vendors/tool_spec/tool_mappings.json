@@ -69,6 +69,7 @@
       "SendMessage": "SendMessage",
       "Plan": "TodoWrite",
       "AskUserQuestion": "AskUserQuestion",
+      "ReadMediaFile": "Read",
       "Skill": "Skill"
     },
     "codex": {
@@ -84,7 +85,8 @@
       "SendMessage": "send_input",
       "Plan": "update_plan",
       "AskUserQuestion": "request_user_input",
-      "ReadMediaFile": "view_image"
+      "ReadMediaFile": "view_image",
+      "Skill": "skill"
     },
     "antigravity": {
       "Bash": "run_command",
@@ -98,7 +100,9 @@
       "Agent": "invoke_subagent",
       "SendMessage": "send_message",
       "Plan": "update_steps",
-      "AskUserQuestion": "ask_question"
+      "AskUserQuestion": "ask_question",
+      "ReadMediaFile": "read_file",
+      "Skill": "skill"
     }
   }
 }

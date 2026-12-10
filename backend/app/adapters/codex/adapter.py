@@ -89,7 +89,7 @@ class CodexAdapter(ComposedAgentAdapter):
     ) -> IRSession:
         jsonl_files = jsonl_map.get(session_id, [])
         sqlite_events = self.desktop_surface.parse_sqlite_thread_items(session_id) if session_id in sqlite_ids else []
-        jsonl_sess = self.cli_surface.parse_rollout(jsonl_files[-1]) if jsonl_files else None
+        jsonl_sess = self.cli_surface.parse_rollouts(jsonl_files) if jsonl_files else None
         return assemble_codex_ir_session(
             session_id,
             meta=catalog.get(session_id, {}),
@@ -120,6 +120,7 @@ class CodexAdapter(ComposedAgentAdapter):
             target_id=target_id,
             target_cwd=target_cwd,
             desktop_meta=desktop_meta,
+            target_home=target_home,
         )
 
         # Rollout JSONL is the backing store referenced by both CLI and Desktop
@@ -155,6 +156,7 @@ class CodexAdapter(ComposedAgentAdapter):
             events_migrated=len(prepared.records),
             thinking_blocks_migrated=prepared.thinking_migrated,
             tool_calls_translated=prepared.tools_translated,
+            external_outputs_relocated=prepared.external_outputs_relocated,
             compaction_applied=prepared.compaction_applied,
             warnings=prepared.warnings,
         )

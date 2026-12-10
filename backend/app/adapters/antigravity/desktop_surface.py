@@ -130,7 +130,10 @@ class AntigravityDesktopSurface(BaseSessionSurface):
         parent_session_id: str | None = None
         candidate_paths: list[str] = []
 
-        for idx, step in iter_jsonl_safe(tf_path):
+        raw_steps = list(iter_jsonl_safe(tf_path))
+        total_raw = len(raw_steps)
+
+        for pos, (idx, step) in enumerate(raw_steps):
             stype = step.get("type")
             step_idx = step.get("step_index", idx)
             ts = valid_rfc3339(step.get("created_at"))
@@ -164,6 +167,32 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                     )
 
             elif stype == "PLANNER_RESPONSE":
+                step_status = str(step.get("status") or "").upper()
+                if step_status.endswith("ERROR"):
+                    # Platform/network failed retry attempt (e.g. unexpected EOF) - not part of valid context
+                    continue
+
+                tcalls_raw = step.get("tool_calls")
+                tcalls: list[Any] = list(tcalls_raw) if isinstance(tcalls_raw, list) else []
+                if tcalls:
+                    # Check if a platform stream ERROR_MESSAGE aborted this step before tools executed
+                    n_generic = 0
+                    saw_platform_error = False
+                    look = pos + 1
+                    while look < total_raw:
+                        nxt_type = raw_steps[look][1].get("type")
+                        if nxt_type in ("PLANNER_RESPONSE", "USER_INPUT"):
+                            break
+                        if nxt_type == "GENERIC":
+                            n_generic += 1
+                        elif nxt_type == "ERROR_MESSAGE":
+                            saw_platform_error = True
+                        look += 1
+                    if saw_platform_error and n_generic < len(tcalls):
+                        tcalls = tcalls[:n_generic]
+                        if not tcalls and not str(step.get("content") or "").strip():
+                            continue
+
                 extra_pr = capture_unknown_fields(
                     step,
                     {
@@ -209,8 +238,7 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                         )
                     )
 
-                tcalls = step.get("tool_calls")
-                if isinstance(tcalls, list):
+                if tcalls:
                     for tc_idx, tc in enumerate(tcalls):
                         if not isinstance(tc, dict):
                             continue
@@ -286,21 +314,10 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                     )
                 )
 
-            elif stype == "ERROR_MESSAGE":
-                err_txt = str(step.get("error") or step.get("content") or "")
-                if err_txt:
-                    events.append(
-                        IREvent(
-                            index=len(events),
-                            kind=EventKind.SYSTEM,
-                            role=Role.SYSTEM,
-                            timestamp=ts,
-                            text=f"[Error] {err_txt}",
-                            is_error=True,
-                            provenance=prov,
-                        )
-                    )
-            elif stype not in ("SYSTEM_MESSAGE",):
+            elif stype in ("SYSTEM_MESSAGE", "ERROR_MESSAGE"):
+                # Platform-level runtime/network errors and internal system status are not conversation context
+                continue
+            else:
                 stype_str = str(stype or "UNKNOWN_STEP")
                 DRIFT_REGISTRY.record(
                     vendor="antigravity",

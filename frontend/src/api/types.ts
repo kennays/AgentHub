@@ -100,7 +100,6 @@ export interface MigrationRequest {
   target_vendor: Vendor;
   target_surface?: TargetSurface;
   target_cwd?: string | null;
-  compaction_strategy: "active_window" | "full_history";
   preserve_thinking: boolean;
   translate_tools: boolean;
   custom_title?: string | null;
@@ -118,6 +117,7 @@ export interface MigrationResult {
   events_migrated: number;
   thinking_blocks_migrated: number;
   tool_calls_translated: number;
+  external_outputs_relocated?: number;
   compaction_applied: boolean;
   warnings: string[];
   created_at?: string;

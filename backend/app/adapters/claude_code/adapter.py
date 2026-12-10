@@ -97,7 +97,7 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
             raise ValueError("不支持同厂商迁移（Claude Code -> Claude Code），请直接使用原生平台能力。")
 
         target_home = (target_home_override or self.home).expanduser().resolve()
-        prepared = prepare_claude_migration_payload(source_session, request)
+        prepared = prepare_claude_migration_payload(source_session, request, target_home=target_home)
         out_path = self.cli_surface.write_session_file(target_home, prepared)
 
         synced: list[str] = []
@@ -132,6 +132,7 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
             events_migrated=len(prepared.records),
             thinking_blocks_migrated=prepared.thinking_migrated,
             tool_calls_translated=prepared.tools_translated,
+            external_outputs_relocated=prepared.external_outputs_relocated,
             compaction_applied=prepared.compaction_applied,
             warnings=prepared.warnings,
         )

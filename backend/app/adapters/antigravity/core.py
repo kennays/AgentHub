@@ -20,8 +20,14 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
 
-from app.adapters.common import atomic_write_bytes, utc_now_iso, valid_rfc3339
-from app.models.ir import EventKind, IRSession, MediaBlock, MigrationRequest, Role, Vendor
+from app.adapters.common import (
+    atomic_write_bytes,
+    relocate_external_tool_output,
+    slice_active_compaction_window,
+    utc_now_iso,
+    valid_rfc3339,
+)
+from app.models.ir import EventKind, IRSession, MediaBlock, MigrationRequest, Role, TargetSurface, Vendor
 from app.services.tool_translator import translate_tool_call
 
 STEP_STATUS_DONE = 3
@@ -357,6 +363,7 @@ class PreparedAntigravityMigration:
     transcript_lines: list[dict[str, Any]]
     thinking_migrated: int
     tools_translated: int
+    external_outputs_relocated: int
     compaction_applied: bool
     warnings: list[str] = field(default_factory=list)
 
@@ -397,18 +404,14 @@ def prepare_antigravity_migration_payload(
         project_id=project_id,
     )
 
-    events = list(source_session.events)
-    compaction_applied = False
-    if request.compaction_strategy == "active_window":
-        last_comp_idx = max(
-            (i for i, e in enumerate(events) if e.kind == EventKind.COMPACTION),
-            default=-1,
-        )
-        if last_comp_idx >= 0:
-            events = events[last_comp_idx:]
-            compaction_applied = True
+    events, compaction_applied = slice_active_compaction_window(list(source_session.events))
 
     uploads_dir = target_agy_home / "brain" / target_id / ".user_uploaded"
+    sidecar_tool_results_dir = (
+        target_agy_home / "conversations" / f"{target_id}.tool-results"
+        if request.target_surface == TargetSurface.CLI
+        else target_agy_home / "brain" / target_id / "tool-results"
+    )
 
     db_rows: list[tuple[int, int, int, bytes, bytes]] = []
     transcript_lines: list[dict[str, Any]] = []
@@ -416,6 +419,7 @@ def prepare_antigravity_migration_payload(
     pending_thinking: list[str] = []
     thinking_migrated = 0
     tools_translated = 0
+    external_outputs_relocated = 0
     warnings: list[str] = []
     gen_call_seq = 0
     first_user_preview = ""
@@ -589,9 +593,10 @@ def prepare_antigravity_migration_payload(
             gen_call_seq += 1
             src_cid = ev.tool_call_id
             target_cid = src_cid or f"agenthub-{target_id[:8]}-{gen_call_seq}"
+            orig_inp = ev.tool_input if isinstance(ev.tool_input, dict) else ({"raw_input": ev.tool_input} if ev.tool_input else {})
             if request.translate_tools:
                 tname, tinp = translate_tool_call(ev.tool_name, ev.tool_input, Vendor.ANTIGRAVITY)
-                if tname != ev.tool_name:
+                if tname != ev.tool_name or tinp != orig_inp:
                     tools_translated += 1
             else:
                 tname = ev.tool_name or "unknown_tool"
@@ -641,7 +646,14 @@ def prepare_antigravity_migration_payload(
                 tname = ev.tool_name or "unknown_tool"
                 tinp = {}
 
-            res_txt = ev.text or ""
+            res_txt, relocated = relocate_external_tool_output(
+                ev.text or "",
+                ev.extra_fields,
+                sidecar_tool_results_dir,
+                fallback_stem=cid,
+            )
+            if relocated is not None:
+                external_outputs_relocated += 1
             arg_entries = b""
             if isinstance(tinp, dict):
                 for k, v in list(tinp.items())[:20]:
@@ -729,6 +741,7 @@ def prepare_antigravity_migration_payload(
         transcript_lines=transcript_lines,
         thinking_migrated=thinking_migrated,
         tools_translated=tools_translated,
+        external_outputs_relocated=external_outputs_relocated,
         compaction_applied=compaction_applied,
         warnings=warnings,
     )

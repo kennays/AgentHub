@@ -10,6 +10,7 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import sqlite3
 import tempfile
 import time
@@ -19,7 +20,20 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator
 
-from app.models.ir import MediaBlock
+from app.models.ir import EventKind, IREvent, MediaBlock
+
+_EMPTY_COMPACTION_MARKERS = {
+    "",
+    "context compaction checkpoint",
+    "context compaction boundary",
+    "codex context compacted",
+    "antigravity checkpoint",
+    "context compacted",
+}
+_PERSISTED_OUTPUT_PATH_RE = re.compile(
+    r"(<persisted-output>.*?Full output saved to:\s*)([^\r\n]+)",
+    re.DOTALL,
+)
 
 PORTABLE_IMAGE_MEDIA_TYPES = {
     "image/gif",
@@ -297,3 +311,83 @@ def media_to_codex_url(media: MediaBlock) -> str | None:
     if media.remote_url:
         return media.remote_url
     return None
+
+
+def has_meaningful_compaction_summary(ev: IREvent) -> bool:
+    """Return True only when a COMPACTION event actually carries replacement summary text."""
+    if ev.kind != EventKind.COMPACTION:
+        return False
+    txt = (ev.text or "").strip()
+    if not txt or txt.lower() in _EMPTY_COMPACTION_MARKERS:
+        return False
+    return True
+
+
+def slice_active_compaction_window(events: list[IREvent]) -> tuple[list[IREvent], bool]:
+    """Slice events from the latest summary-bearing compaction checkpoint.
+
+    Empty compaction markers (e.g. Codex SQLite's summary-less `contextCompaction` row when
+    pre-compaction items are still present in `thread_items`) are skipped as cut points so
+    prior conversation context is never discarded without a replacement summary.
+    """
+    last_summary_idx = max(
+        (i for i, ev in enumerate(events) if has_meaningful_compaction_summary(ev)),
+        default=-1,
+    )
+    if last_summary_idx > 0:
+        return list(events[last_summary_idx:]), True
+    if last_summary_idx == 0:
+        return list(events), True
+    return [ev for ev in events if ev.kind != EventKind.COMPACTION or has_meaningful_compaction_summary(ev)], False
+
+
+def extract_persisted_output_path(text: str | None) -> str | None:
+    """Detect Claude-style `<persisted-output>` external tool-result file pointer without reading file into context."""
+    if not text or "<persisted-output>" not in text:
+        return None
+    m = _PERSISTED_OUTPUT_PATH_RE.search(text)
+    if not m:
+        return None
+    candidate = m.group(2).strip()
+    return candidate or None
+
+
+def relocate_external_tool_output(
+    text: str | None,
+    extra_fields: dict[str, Any] | None,
+    target_sidecar_dir: Path,
+    *,
+    fallback_stem: str = "tool_output",
+) -> tuple[str, Path | None]:
+    """Copy an externalized large tool output file to target sidecar directory and rewrite path pointer in text.
+
+    Keeps the conversation context lean (only the short preview + updated file pointer stays in context).
+    """
+    raw_text = text or ""
+    src_str = (extra_fields or {}).get("external_output_path") if isinstance(extra_fields, dict) else None
+    if not isinstance(src_str, str) or not src_str.strip():
+        src_str = extract_persisted_output_path(raw_text)
+    if not src_str:
+        return raw_text, None
+
+    src_path = Path(src_str.strip())
+    if not src_path.is_file():
+        return raw_text, None
+
+    target_sidecar_dir.mkdir(parents=True, exist_ok=True)
+    dst_name = src_path.name or f"{fallback_stem}.txt"
+    dst_path = target_sidecar_dir / dst_name
+    if dst_path.resolve() != src_path.resolve():
+        if dst_path.exists():
+            dst_path = target_sidecar_dir / f"{src_path.stem}_{uuid.uuid4().hex[:6]}{src_path.suffix or '.txt'}"
+        shutil.copy2(src_path, dst_path)
+
+    if "<persisted-output>" in raw_text and _PERSISTED_OUTPUT_PATH_RE.search(raw_text):
+        updated_text = _PERSISTED_OUTPUT_PATH_RE.sub(
+            lambda m: f"{m.group(1)}{dst_path}",
+            raw_text,
+            count=1,
+        )
+    else:
+        updated_text = raw_text
+    return updated_text, dst_path

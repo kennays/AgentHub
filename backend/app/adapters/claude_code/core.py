@@ -15,12 +15,15 @@ from typing import Any
 from app.adapters.common import (
     encode_jsonl,
     epoch_to_iso,
+    extract_persisted_output_path,
     extract_text,
     iter_jsonl_safe,
     media_from_claude_source,
     media_to_claude_source,
     normalize_path_str,
     project_name_from_path,
+    relocate_external_tool_output,
+    slice_active_compaction_window,
     utc_now_iso,
     valid_rfc3339,
 )
@@ -110,7 +113,50 @@ def select_active_dag(records: list[tuple[int, dict[str, Any]]]) -> list[tuple[i
         break
 
     dag_ordered = list(reversed(leaf_to_root))
-    dag_uuids = {v.get("uuid") for _, v in dag_ordered if v.get("uuid")}
+    dag_uuids = {v.get("uuid") for _, v in dag_ordered if isinstance(v.get("uuid"), str) and v.get("uuid")}
+
+    # Collect tool_use IDs emitted on the active DAG spine so parallel tool_result side-nodes
+    # (created when Claude Code runs multiple tools concurrently) are recovered without pulling in
+    # rewound/abandoned user prompt branches.
+    active_tool_ids: set[str] = set()
+    for _, val in dag_ordered:
+        msg = val.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+            for blk in msg["content"]:
+                if isinstance(blk, dict) and blk.get("type") == "tool_use" and isinstance(blk.get("id"), str):
+                    active_tool_ids.add(blk["id"])
+
+    if active_tool_ids:
+        added = True
+        while added:
+            added = False
+            for idx, val in records:
+                u = val.get("uuid")
+                p = val.get("parentUuid")
+                if (
+                    not isinstance(u, str)
+                    or u in dag_uuids
+                    or not isinstance(p, str)
+                    or p not in dag_uuids
+                    or val.get("type") != "user"
+                    or val.get("isMeta") is True
+                    or val.get("isSidechain") is True
+                ):
+                    continue
+                msg = val.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if not isinstance(content, list) or not content:
+                    continue
+                result_ids = [
+                    b.get("tool_use_id")
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "tool_result" and isinstance(b.get("tool_use_id"), str)
+                ]
+                if result_ids and all(rid in active_tool_ids for rid in result_ids):
+                    dag_ordered.append((idx, val))
+                    dag_uuids.add(u)
+                    added = True
+
     for idx, val in records:
         if val.get("type") == "attachment" and val.get("uuid") not in dag_uuids:
             dag_ordered.append((idx, val))
@@ -351,6 +397,8 @@ def parse_claude_jsonl_session(
                             mb = media_from_claude_source(sub.get("source"))
                             if mb:
                                 res_media.append(mb)
+                ext_out_path = extract_persisted_output_path(res_text)
+                res_extra = {"external_output_path": ext_out_path} if ext_out_path else {}
                 events.append(
                     IREvent(
                         index=len(events),
@@ -362,6 +410,7 @@ def parse_claude_jsonl_session(
                         is_error=blk.get("is_error") is True,
                         media=res_media,
                         provenance=prov,
+                        extra_fields=res_extra,
                     )
                 )
             elif btype == "image":
@@ -448,6 +497,7 @@ class PreparedClaudeMigration:
     jsonl_bytes: bytes
     thinking_migrated: int
     tools_translated: int
+    external_outputs_relocated: int
     compaction_applied: bool
     warnings: list[str] = field(default_factory=list)
 
@@ -455,6 +505,8 @@ class PreparedClaudeMigration:
 def prepare_claude_migration_payload(
     source_session: IRSession,
     request: MigrationRequest,
+    *,
+    target_home: Path | None = None,
 ) -> PreparedClaudeMigration:
     """Convert unified IRSession into Claude Code's DAG-chained JSONL records."""
     target_id = str(uuid.uuid4())
@@ -468,16 +520,12 @@ def prepare_claude_migration_payload(
     fallback_ts = valid_rfc3339(source_session.created_at) or utc_now_iso()
     title = request.custom_title or f"[{source_session.vendor.value}→claude] {source_session.title}"
 
-    events = list(source_session.events)
-    compaction_applied = False
-    if request.compaction_strategy == "active_window":
-        last_comp_idx = max(
-            (i for i, e in enumerate(events) if e.kind == EventKind.COMPACTION),
-            default=-1,
+    events, compaction_applied = slice_active_compaction_window(list(source_session.events))
+    sidecar_tool_results_dir: Path | None = None
+    if target_home is not None:
+        sidecar_tool_results_dir = (
+            target_home / "projects" / encode_claude_project_dir(target_cwd) / target_id / "tool-results"
         )
-        if last_comp_idx >= 0:
-            events = events[last_comp_idx:]
-            compaction_applied = True
 
     emitted: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -489,6 +537,7 @@ def prepare_claude_migration_payload(
     seen_call_ids: set[str] = set()
     thinking_migrated = 0
     tools_translated = 0
+    external_outputs_relocated = 0
 
     def common_envelope(rec_uuid: str, ts: str) -> dict[str, Any]:
         return {
@@ -552,8 +601,12 @@ def prepare_claude_migration_payload(
 
         if ev.kind == EventKind.COMPACTION:
             flush()
+            prev_parent = parent_uuid
             b_uuid = str(uuid.uuid4())
             b_rec = common_envelope(b_uuid, ev_ts)
+            b_rec["parentUuid"] = None
+            if prev_parent:
+                b_rec["logicalParentUuid"] = prev_parent
             b_rec.update(
                 {
                     "type": "system",
@@ -630,9 +683,10 @@ def prepare_claude_migration_payload(
                 cid = f"{cid}_{uuid.uuid4().hex[:6]}"
                 generated_tool_ids.append(cid)
             seen_call_ids.add(cid)
+            orig_inp = ev.tool_input if isinstance(ev.tool_input, dict) else ({"raw_input": ev.tool_input} if ev.tool_input else {})
             if request.translate_tools:
                 tname, tinp = translate_tool_call(ev.tool_name, ev.tool_input, Vendor.CLAUDE)
-                if tname != ev.tool_name:
+                if tname != ev.tool_name or tinp != orig_inp:
                     tools_translated += 1
             else:
                 tname = ev.tool_name or "unknown_tool"
@@ -641,18 +695,37 @@ def prepare_claude_migration_payload(
             continue
 
         if ev.kind == EventKind.TOOL_RESULT:
+            cid = ev.tool_call_id
+            if not cid or cid not in seen_call_ids:
+                cid = generated_tool_ids.popleft() if generated_tool_ids else None
+            res_txt = ev.text or ""
+            if sidecar_tool_results_dir is not None:
+                res_txt, relocated = relocate_external_tool_output(
+                    res_txt,
+                    ev.extra_fields,
+                    sidecar_tool_results_dir,
+                    fallback_stem=cid or "tool_output",
+                )
+                if relocated is not None:
+                    external_outputs_relocated += 1
+            if cid is None:
+                # Non-call ambient state block from source vendor: do not invent a fake tool_use_id
+                if res_txt.strip():
+                    if pending_role not in (None, Role.USER):
+                        flush()
+                    pending_role = Role.USER
+                    pending_ts = pending_ts or ev_ts
+                    pending_blocks.append({"type": "text", "text": res_txt})
+                continue
             if pending_role == Role.ASSISTANT:
                 flush()
             elif pending_role == Role.USER and any(b.get("type") != "tool_result" for b in pending_blocks):
                 flush()
             pending_role = Role.USER
             pending_ts = pending_ts or ev_ts
-            cid = ev.tool_call_id
-            if not cid or cid not in seen_call_ids:
-                cid = generated_tool_ids.popleft() if generated_tool_ids else (cid or f"toolu_orphan_{uuid.uuid4().hex}")
             res_blocks: list[dict[str, Any]] = []
-            if ev.text:
-                res_blocks.append({"type": "text", "text": ev.text})
+            if res_txt:
+                res_blocks.append({"type": "text", "text": res_txt})
             for mb in ev.media:
                 src = media_to_claude_source(mb)
                 if src:
@@ -684,6 +757,7 @@ def prepare_claude_migration_payload(
         jsonl_bytes=encode_jsonl(emitted),
         thinking_migrated=thinking_migrated,
         tools_translated=tools_translated,
+        external_outputs_relocated=external_outputs_relocated,
         compaction_applied=compaction_applied,
         warnings=warnings,
     )

@@ -17,6 +17,7 @@ from app.adapters.base import BaseSessionSurface, SurfaceKind
 from app.adapters.codex.core import PINNED_CODEX_VERSION, PreparedCodexMigration
 from app.adapters.common import (
     epoch_to_iso,
+    extract_persisted_output_path,
     extract_text,
     media_from_data_or_url,
     media_from_local_file,
@@ -232,6 +233,7 @@ class CodexDesktopSurface(BaseSessionSurface):
                     )
                     out_txt = str(obj.get("aggregatedOutput") or "")
                     exit_code = obj.get("exitCode")
+                    ext_out = extract_persisted_output_path(out_txt)
                     events.append(
                         IREvent(
                             kind=EventKind.TOOL_RESULT,
@@ -243,6 +245,7 @@ class CodexDesktopSurface(BaseSessionSurface):
                             text=out_txt,
                             is_error=isinstance(exit_code, int) and exit_code != 0,
                             provenance=prov,
+                            extra_fields={"external_output_path": ext_out} if ext_out else {},
                         )
                     )
                 elif itype == "fileChange":
@@ -544,33 +547,35 @@ class CodexDesktopSurface(BaseSessionSurface):
                 conn = sqlite3.connect(str(th_db), timeout=10.0)
                 try:
                     turn_cols = {r[1] for r in conn.execute("PRAGMA table_info('thread_turns')").fetchall()}
-                    turn_row: dict[str, Any] = {
-                        "thread_id": prepared.target_id,
-                        "turn_id": prepared.turn_id,
-                        "rollout_ordinal": 2,
-                        "status": "completed",
-                        "started_at": prepared.now_sec,
-                        "completed_at": prepared.now_sec,
-                        "duration_ms": 0,
-                        "first_user_item_id": prepared.first_user_item_id,
-                        "final_agent_item_id": prepared.final_agent_item_id,
-                        "rollout_byte_offset": 0,
-                        "rollout_end_ordinal": record_count - 1,
-                        "rollout_end_byte_offset": jsonl_byte_len,
-                        "root_turn_id": prepared.turn_id,
-                    }
-                    t_filt = {k: v for k, v in turn_row.items() if k in turn_cols}
-                    conn.execute(
-                        f"INSERT OR REPLACE INTO thread_turns ({', '.join(t_filt)}) VALUES ({', '.join('?' for _ in t_filt)})",
-                        tuple(t_filt.values()),
-                    )
-                    for item_id, ord_idx, c_ms, itype, iobj in prepared.projected_items:
+                    for turn in prepared.turns:
+                        duration_ms = max(0, (turn.completed_at - turn.started_at) * 1000)
+                        turn_row: dict[str, Any] = {
+                            "thread_id": prepared.target_id,
+                            "turn_id": turn.turn_id,
+                            "rollout_ordinal": turn.rollout_ordinal,
+                            "status": "completed",
+                            "started_at": turn.started_at,
+                            "completed_at": turn.completed_at,
+                            "duration_ms": duration_ms,
+                            "first_user_item_id": turn.first_user_item_id,
+                            "final_agent_item_id": turn.final_agent_item_id,
+                            "rollout_byte_offset": turn.rollout_byte_offset,
+                            "rollout_end_ordinal": turn.rollout_end_ordinal,
+                            "rollout_end_byte_offset": turn.rollout_end_byte_offset,
+                            "root_turn_id": turn.turn_id,
+                        }
+                        t_filt = {k: v for k, v in turn_row.items() if k in turn_cols}
+                        conn.execute(
+                            f"INSERT OR REPLACE INTO thread_turns ({', '.join(t_filt)}) VALUES ({', '.join('?' for _ in t_filt)})",
+                            tuple(t_filt.values()),
+                        )
+                    for item_turn_id, item_id, ord_idx, c_ms, itype, iobj in prepared.projected_items:
                         conn.execute(
                             "INSERT OR REPLACE INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) "
                             "VALUES (?,?,?,?,?,?,?,?)",
                             (
                                 prepared.target_id,
-                                prepared.turn_id,
+                                item_turn_id,
                                 item_id,
                                 ord_idx,
                                 c_ms,

@@ -39,7 +39,6 @@ export function SessionsView({
   const [migSurface, setMigSurface] = useState<TargetSurface>("both");
   const [migCwd, setMigCwd] = useState<string>("");
   const [migTitle, setMigTitle] = useState<string>("");
-  const [migStrategy, setMigStrategy] = useState<"active_window" | "full_history">("active_window");
   const [migKeepThinking, setMigKeepThinking] = useState<boolean>(true);
   const [migTransTools, setMigTransTools] = useState<boolean>(true);
   const [migBusy, setMigBusy] = useState<boolean>(false);
@@ -94,7 +93,6 @@ export function SessionsView({
         target_vendor: migTarget,
         target_surface: migSurface,
         target_cwd: migCwd.trim() || null,
-        compaction_strategy: migStrategy,
         preserve_thinking: migKeepThinking,
         translate_tools: migTransTools,
         custom_title: migTitle.trim() || null,
@@ -490,16 +488,6 @@ export function SessionsView({
               onChange={(e) => setMigTitle(e.target.value)}
             />
 
-            <label style={{ fontSize: 12, fontWeight: 600 }}>上下文压缩策略</label>
-            <select
-              className="ctrl-select"
-              value={migStrategy}
-              onChange={(e) => setMigStrategy(e.target.value as "active_window" | "full_history")}
-            >
-              <option value="active_window">从最后一次压缩摘要起迁移活跃上下文（推荐）</option>
-              <option value="full_history">强制迁移压缩前后的全量原始历史</option>
-            </select>
-
             <div style={{ display: "flex", gap: 16, fontSize: 12.5 }}>
               <label style={{ cursor: "pointer" }}>
                 <input
@@ -538,6 +526,9 @@ export function SessionsView({
                       : "仅命令行 CLI"}
                   ）！事件 {migResult.events_migrated} · 思考 {migResult.thinking_blocks_migrated} · 工具转换{" "}
                   {migResult.tool_calls_translated}
+                  {(migResult.external_outputs_relocated || 0) > 0
+                    ? ` · 外置输出文件 ${migResult.external_outputs_relocated}`
+                    : ""}
                 </div>
                 <div style={{ wordBreak: "break-all" }}>文件: {migResult.target_path}</div>
                 {(migResult.target_surface || "both") !== "cli" && (

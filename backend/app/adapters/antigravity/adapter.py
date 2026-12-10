@@ -146,6 +146,7 @@ class AntigravityAdapter(ComposedAgentAdapter):
             events_migrated=len(prepared.db_rows),
             thinking_blocks_migrated=prepared.thinking_migrated,
             tool_calls_translated=prepared.tools_translated,
+            external_outputs_relocated=prepared.external_outputs_relocated,
             compaction_applied=prepared.compaction_applied,
             warnings=prepared.warnings,
         )

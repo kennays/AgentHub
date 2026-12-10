@@ -15,6 +15,7 @@ from app.adapters.base import BaseSessionSurface, SurfaceKind
 from app.adapters.codex.core import (
     ROLLOUT_UUID_RE,
     PreparedCodexMigration,
+    parse_rollout_files,
     parse_rollout_jsonl,
 )
 from app.adapters.common import atomic_write_bytes, iter_jsonl_safe, valid_rfc3339
@@ -73,9 +74,12 @@ class CodexCliSurface(BaseSessionSurface):
     def parse_rollout(self, path: Path) -> dict[str, Any]:
         return parse_rollout_jsonl(path)
 
+    def parse_rollouts(self, paths: list[Path]) -> dict[str, Any] | None:
+        return parse_rollout_files(paths)
+
     def write_rollout_file(self, target_home: Path, prepared: PreparedCodexMigration) -> Path:
         """Persist canonical rollout JSONL file to sessions/YYYY/MM/DD/."""
-        dt_local = datetime.now()
+        dt_local = prepared.rollout_dt
         fname = f"rollout-{dt_local.strftime('%Y-%m-%dT%H-%M-%S')}-{prepared.target_id}.jsonl"
         out_path = (
             target_home

@@ -200,7 +200,6 @@ class MigrationRequest(FlexibleIRModel):
     target_vendor: Vendor
     target_surface: TargetSurface = TargetSurface.BOTH
     target_cwd: str | None = None
-    compaction_strategy: str = "active_window"
     preserve_thinking: bool = True
     translate_tools: bool = True
     custom_title: str | None = None
@@ -218,5 +217,6 @@ class MigrationResult(FlexibleIRModel):
     events_migrated: int
     thinking_blocks_migrated: int
     tool_calls_translated: int
+    external_outputs_relocated: int = 0
     compaction_applied: bool
     warnings: list[str] = Field(default_factory=list)

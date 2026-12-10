@@ -98,7 +98,6 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
                 source_session_id=picked[src_v],
                 target_vendor=dst_v,
                 target_cwd=str(target_cwd),
-                compaction_strategy="active_window",
                 preserve_thinking=True,
                 translate_tools=True,
             ),
