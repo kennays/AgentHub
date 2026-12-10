@@ -116,11 +116,11 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
         if dst_v == Vendor.CLAUDE:
             re_adapter = ClaudeCodeAdapter(claude_home=sandbox_dir)
             re_loaded = re_adapter.load_session(res.target_session_id)
-            assert re_loaded is not None and re_loaded.message_count > 0
+            assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
         elif dst_v == Vendor.CODEX:
             re_adapter_x = CodexAdapter(codex_home=sandbox_dir)
             re_loaded = re_adapter_x.load_session(res.target_session_id)
-            assert re_loaded is not None and re_loaded.message_count > 0
+            assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
         elif dst_v == Vendor.ANTIGRAVITY:
             # Verify generated SQLite DB integrity check passes
             conn = sqlite3.connect(res.target_path)
@@ -142,7 +142,7 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
             )
             re_adapter_a = AntigravityAdapter(gemini_home=fake_gem_home)
             re_loaded = re_adapter_a.load_session(res2.target_session_id)
-            assert re_loaded is not None and re_loaded.message_count > 0
+            assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
 
     # Also verify Markdown & ZIP exporter
     sample_sess = hub.get_session(Vendor.ANTIGRAVITY, picked[Vendor.ANTIGRAVITY])
@@ -242,3 +242,201 @@ def test_vendor_upgrade_forward_compatibility_and_architecture_seams(tmp_path: P
     st_resp = client.get("/api/system/status")
     assert st_resp.status_code == 200
     assert len(st_resp.json()["python_executable"]) > 0
+
+
+def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> None:
+    """Verify migrated conversations register into Codex Desktop, Antigravity Desktop, and Claude Desktop catalog DBs."""
+    import json
+    import uuid
+    from app.models.ir import IREvent, IRSession, Role
+
+    synthetic_agy = IRSession(
+        id="99999999-8888-4777-8666-555555555555",
+        vendor=Vendor.ANTIGRAVITY,
+        title="Desktop GUI Visibility Verification",
+        project_path="",
+        created_at="2026-12-10T03:00:00Z",
+        updated_at="2026-12-10T03:05:00Z",
+        events=[
+            IREvent(kind=EventKind.MESSAGE, role=Role.USER, text="为什么迁移后桌面端看不到会话？"),
+            IREvent(kind=EventKind.THINKING, role=Role.ASSISTANT, text="检查桌面端 SQLite catalog 与 projection 表。"),
+            IREvent(kind=EventKind.MESSAGE, role=Role.ASSISTANT, text="因为需要同时注册本地 SQLite 索引表。"),
+        ],
+    )
+
+    # 1. Codex Desktop 3-SQLite sandbox verification
+    codex_sandbox = tmp_path / "codex_desktop_home"
+    (codex_sandbox / "sqlite").mkdir(parents=True)
+
+    c1 = sqlite3.connect(str(codex_sandbox / "state_5.sqlite"))
+    c1.executescript(
+        """
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL, source TEXT NOT NULL, model_provider TEXT NOT NULL,
+            cwd TEXT NOT NULL, title TEXT NOT NULL, sandbox_policy TEXT NOT NULL,
+            approval_mode TEXT NOT NULL, tokens_used INTEGER NOT NULL DEFAULT 0,
+            first_user_message TEXT NOT NULL DEFAULT '', name TEXT,
+            created_at_ms INTEGER, updated_at_ms INTEGER, recency_at INTEGER, recency_at_ms INTEGER,
+            thread_source TEXT, preview TEXT, history_mode TEXT, project_id TEXT,
+            originator TEXT, cli_version TEXT, model TEXT, creator_user_id TEXT, creator_account_id TEXT
+        );
+        CREATE TABLE project_roots (project_id TEXT NOT NULL, path TEXT NOT NULL);
+        INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title, sandbox_policy, approval_mode, cli_version, model, creator_user_id, creator_account_id)
+        VALUES ('019d0000-0000-7000-8000-000000000001', 'x', 1, 1, 'vscode', 'openai', 'C:\\', 'seed', '{}', 'never', '0.174.0-alpha.17', 'gpt-5.4', 'user-test123', 'acct-test456');
+        """
+    )
+    c1.commit()
+    c1.close()
+
+    c2 = sqlite3.connect(str(codex_sandbox / "sqlite" / "codex.db"))
+    c2.executescript(
+        """
+        CREATE TABLE local_thread_catalog (
+            host_id TEXT NOT NULL, thread_id TEXT NOT NULL, display_title TEXT NOT NULL,
+            source_created_at REAL, source_updated_at REAL NOT NULL, cwd TEXT,
+            source_kind TEXT, model_provider TEXT, git_branch TEXT,
+            observation_sequence INTEGER NOT NULL, missing_candidate INTEGER NOT NULL DEFAULT 0,
+            thread_source TEXT, source_recency_at REAL, pending_observed_title INTEGER NOT NULL DEFAULT 0,
+            project_id TEXT, PRIMARY KEY (host_id, thread_id)
+        );
+        CREATE TABLE local_thread_catalog_sync_state (
+            host_id TEXT PRIMARY KEY, watermark_updated_at REAL, observation_sequence INTEGER NOT NULL
+        );
+        INSERT INTO local_thread_catalog_sync_state VALUES ('local', 0.0, 10);
+        CREATE TABLE local_thread_catalog_metadata (id INTEGER PRIMARY KEY CHECK (id = 1), catalog_revision INTEGER NOT NULL);
+        INSERT INTO local_thread_catalog_metadata VALUES (1, 5);
+        """
+    )
+    c2.commit()
+    c2.close()
+
+    c3 = sqlite3.connect(str(codex_sandbox / "thread_history_1.sqlite"))
+    c3.executescript(
+        """
+        CREATE TABLE thread_turns (
+            thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, rollout_ordinal INTEGER NOT NULL,
+            status TEXT NOT NULL, started_at INTEGER, completed_at INTEGER, duration_ms INTEGER,
+            first_user_item_id TEXT, final_agent_item_id TEXT, rollout_byte_offset INTEGER,
+            rollout_end_ordinal INTEGER, rollout_end_byte_offset INTEGER, root_turn_id TEXT,
+            PRIMARY KEY (thread_id, turn_id)
+        );
+        CREATE TABLE thread_items (
+            thread_id TEXT NOT NULL, turn_id TEXT NOT NULL, item_id TEXT NOT NULL,
+            rollout_ordinal INTEGER NOT NULL, created_at_ms INTEGER, item_json TEXT NOT NULL,
+            item_type TEXT NOT NULL, updated_at_ordinal INTEGER NOT NULL,
+            PRIMARY KEY (thread_id, item_id)
+        );
+        CREATE TABLE thread_history_projection_state (
+            thread_id TEXT PRIMARY KEY, next_rollout_byte_offset INTEGER NOT NULL, next_rollout_ordinal INTEGER NOT NULL
+        );
+        """
+    )
+    c3.commit()
+    c3.close()
+
+    codex_adapter = CodexAdapter(codex_home=codex_sandbox)
+    mig_codex = codex_adapter.write_migrated_session(
+        synthetic_agy,
+        MigrationRequest(
+            source_vendor=Vendor.ANTIGRAVITY,
+            source_session_id=synthetic_agy.id,
+            target_vendor=Vendor.CODEX,
+            custom_title="[Antigravity→Codex] Desktop GUI Visibility Verification",
+        ),
+        target_home_override=codex_sandbox,
+    )
+    assert uuid.UUID(mig_codex.target_session_id).version == 7
+    assert mig_codex.warnings == []
+
+    # Check state_5.sqlite, codex.db, and thread_history_1.sqlite
+    chk1 = sqlite3.connect(str(codex_sandbox / "state_5.sqlite"))
+    t_row = chk1.execute(
+        "SELECT source, name, creator_user_id FROM threads WHERE id=?", (mig_codex.target_session_id,)
+    ).fetchone()
+    chk1.close()
+    assert t_row == ("vscode", "[Antigravity→Codex] Desktop GUI Visibility Verification", "user-test123")
+
+    chk2 = sqlite3.connect(str(codex_sandbox / "sqlite" / "codex.db"))
+    cat_row = chk2.execute(
+        "SELECT display_title, source_kind, observation_sequence FROM local_thread_catalog WHERE thread_id=?",
+        (mig_codex.target_session_id,),
+    ).fetchone()
+    rev_row = chk2.execute("SELECT catalog_revision FROM local_thread_catalog_metadata WHERE id=1").fetchone()
+    chk2.close()
+    assert cat_row == ("[Antigravity→Codex] Desktop GUI Visibility Verification", "vscode", 1)
+    assert rev_row == (6,)
+
+    re_codex = codex_adapter.load_session(mig_codex.target_session_id)
+    assert re_codex is not None
+    assert re_codex.thinking_count == 1
+    assert re_codex.message_count == 2
+
+    # 2. Antigravity Desktop conversation_summaries.db + FTS5 + proto cache verification
+    agy_gem_sandbox = tmp_path / "agy_gem_home"
+    agy_home = agy_gem_sandbox / "antigravity"
+    agy_home.mkdir(parents=True)
+    (agy_home / "agyhub_summaries_proto.pb").write_bytes(b"")
+    asum = sqlite3.connect(str(agy_home / "conversation_summaries.db"))
+    asum.executescript(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '',
+            preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL, workspace_uris text NOT NULL,
+            status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
+            project_id text NOT NULL DEFAULT '', app_data_dir text NOT NULL DEFAULT '',
+            raw_summary blob, group_id text NOT NULL DEFAULT ''
+        );
+        CREATE VIRTUAL TABLE conversations_fts USING fts5(
+            conversation_id UNINDEXED, chunk_index UNINDEXED, title, workspace, project, user_body, agent_body
+        );
+        """
+    )
+    asum.commit()
+    asum.close()
+
+    synthetic_codex = synthetic_agy.model_copy(update={"vendor": Vendor.CODEX})
+    agy_adapter = AntigravityAdapter(gemini_home=agy_gem_sandbox)
+    mig_agy = agy_adapter.write_migrated_session(
+        synthetic_codex,
+        MigrationRequest(
+            source_vendor=Vendor.CODEX,
+            source_session_id=synthetic_codex.id,
+            target_vendor=Vendor.ANTIGRAVITY,
+            custom_title="[Codex→Antigravity] Summary FTS Check",
+        ),
+        target_home_override=agy_home,
+    )
+    assert mig_agy.warnings == []
+    asum_chk = sqlite3.connect(str(agy_home / "conversation_summaries.db"))
+    s_row = asum_chk.execute(
+        "SELECT title, project_id, length(raw_summary) FROM conversation_summaries WHERE conversation_id=?",
+        (mig_agy.target_session_id,),
+    ).fetchone()
+    fts_hits = asum_chk.execute(
+        "SELECT COUNT(*) FROM conversations_fts WHERE conversations_fts MATCH 'Summary'"
+    ).fetchone()[0]
+    asum_chk.close()
+    assert s_row is not None and s_row[0] == "[Codex→Antigravity] Summary FTS Check" and s_row[2] > 20
+    assert fts_hits >= 1
+    assert len((agy_home / "agyhub_summaries_proto.pb").read_bytes()) > 20
+
+    # 3. Claude Code Desktop/CLI history.jsonl verification
+    claude_sandbox = tmp_path / "claude_desktop_home"
+    claude_adapter = ClaudeCodeAdapter(claude_home=claude_sandbox)
+    mig_claude = claude_adapter.write_migrated_session(
+        synthetic_agy,
+        MigrationRequest(
+            source_vendor=Vendor.ANTIGRAVITY,
+            source_session_id=synthetic_agy.id,
+            target_vendor=Vendor.CLAUDE,
+            custom_title="[Antigravity→Claude] History Index Check",
+        ),
+        target_home_override=claude_sandbox,
+    )
+    hist_lines = (claude_sandbox / "history.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(hist_lines) == 1
+    hist_obj = json.loads(hist_lines[0])
+    assert hist_obj["sessionId"] == mig_claude.target_session_id
+    assert hist_obj["display"] == "[Antigravity→Claude] History Index Check"

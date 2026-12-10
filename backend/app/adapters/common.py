@@ -12,6 +12,8 @@ import os
 import re
 import sqlite3
 import tempfile
+import time
+import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -59,6 +61,15 @@ def project_name_from_path(path_str: str | None) -> str:
 
 def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def generate_uuid7(ts_ms: int | None = None) -> str:
+    """Generate RFC 9562 time-ordered UUIDv7 (required by Codex Desktop recency/cursor indexing)."""
+    ms = ts_ms if ts_ms is not None else int(time.time() * 1000)
+    rand_a = int.from_bytes(os.urandom(2), "big") & 0x0FFF
+    rand_b = int.from_bytes(os.urandom(8), "big") & 0x3FFFFFFFFFFFFFFF
+    val = ((ms & 0xFFFFFFFFFFFF) << 80) | (0x7 << 76) | (rand_a << 64) | (0x2 << 62) | rand_b
+    return str(uuid.UUID(int=val))
 
 
 def epoch_to_iso(ts: int | float | None) -> str | None:

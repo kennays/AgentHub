@@ -30,6 +30,7 @@ from app.adapters.common import (
     encode_jsonl,
     epoch_to_iso,
     extract_text,
+    generate_uuid7,
     iter_jsonl_safe,
     media_from_data_or_url,
     media_from_local_file,
@@ -683,9 +684,6 @@ class CodexAdapter(BaseAgentAdapter):
             elif rtype == "response_item":
                 itype = pl.get("type")
                 if itype == "message":
-                    if history_mode == "paginated":
-                        # Paginated rollouts store canonical user/assistant messages in event_msg:item_completed
-                        continue
                     rname = pl.get("role")
                     if rname not in ("user", "assistant"):
                         continue
@@ -702,6 +700,27 @@ class CodexAdapter(BaseAgentAdapter):
                                 if mb:
                                     mlist.append(mb)
                     txt = "\n".join(p for p in tparts if p).strip()
+                    if (
+                        role == Role.ASSISTANT
+                        and not mlist
+                        and txt.startswith("<thinking>")
+                        and txt.endswith("</thinking>")
+                    ):
+                        inner_think = txt[len("<thinking>") : -len("</thinking>")].strip()
+                        if inner_think:
+                            events.append(
+                                IREvent(
+                                    kind=EventKind.THINKING,
+                                    role=Role.ASSISTANT,
+                                    timestamp=ts,
+                                    text=inner_think,
+                                    provenance=prov,
+                                )
+                            )
+                        continue
+                    if history_mode == "paginated":
+                        # Paginated rollouts store canonical user/assistant messages in event_msg:item_completed
+                        continue
                     if txt or mlist:
                         events.append(
                             IREvent(
@@ -795,6 +814,53 @@ class CodexAdapter(BaseAgentAdapter):
     # Pillar 2: Cross-Vendor Migration Writer (Target = Codex)
     # =====================================================================
 
+    def _probe_desktop_identity_and_project(
+        self, target_home: Path, target_cwd: Path
+    ) -> dict[str, Any]:
+        """Read logged-in Codex Desktop account identity & matching project_id dynamically from state_5.sqlite."""
+        info: dict[str, Any] = {
+            "creator_user_id": None,
+            "creator_account_id": None,
+            "cli_version": PINNED_CODEX_VERSION,
+            "model": "gpt-5.4",
+            "project_id": None,
+        }
+        state_db = target_home / "state_5.sqlite"
+        if not state_db.is_file():
+            return info
+        try:
+            with readonly_sqlite_conn(state_db) as conn:
+                cols = {r[1] for r in conn.execute("PRAGMA table_info('threads')").fetchall()}
+                select_cols = [
+                    c for c in ("creator_user_id", "creator_account_id", "cli_version", "model") if c in cols
+                ]
+                if select_cols:
+                    row = conn.execute(
+                        f"SELECT {', '.join(select_cols)} FROM threads WHERE source='vscode' ORDER BY updated_at DESC LIMIT 1"
+                    ).fetchone()
+                    if row:
+                        rmap = dict(row)
+                        for k in select_cols:
+                            if rmap.get(k):
+                                info[k] = rmap[k]
+                # Match registered project root if table exists
+                tbls = {
+                    r[0]
+                    for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                }
+                if "project_roots" in tbls:
+                    norm_target = normalize_path_str(target_cwd).lower()
+                    for pr in conn.execute("SELECT project_id, path FROM project_roots").fetchall():
+                        norm_root = normalize_path_str(pr["path"]).lower()
+                        if norm_root and (
+                            norm_target == norm_root or norm_target.startswith(norm_root + "/")
+                        ):
+                            info["project_id"] = pr["project_id"]
+                            break
+        except Exception:
+            pass
+        return info
+
     def write_migrated_session(
         self,
         source_session: IRSession,
@@ -805,12 +871,29 @@ class CodexAdapter(BaseAgentAdapter):
         if source_session.vendor == Vendor.CODEX:
             raise ValueError("不支持同厂商迁移（Codex -> Codex），请直接使用原生平台能力。")
 
+        import sqlite3
+        import time
+
         target_home = (target_home_override or self.home).expanduser().resolve()
-        target_id = str(uuid.uuid4())
-        cwd_str = request.target_cwd or source_session.project_path or str(Path.cwd())
-        target_cwd = Path(cwd_str.replace("/", "\\") if ":" in cwd_str else cwd_str)
-        fallback_ts = valid_rfc3339(source_session.created_at) or utc_now_iso()
+        now_ms = int(time.time() * 1000)
+        now_sec = now_ms // 1000
+        now_iso = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC).isoformat().replace("+00:00", "Z")
+
+        # Codex Desktop orders & indexes threads using time-ordered UUIDv7
+        target_id = generate_uuid7(now_ms)
+        turn_id = generate_uuid7(now_ms + 1)
+
+        raw_cwd = (request.target_cwd or source_session.project_path or "").strip()
+        if raw_cwd:
+            target_cwd = Path(raw_cwd.replace("/", "\\") if ":" in raw_cwd else raw_cwd)
+        else:
+            # Projectless conversation: place in Codex Desktop's standard scratch area instead of AgentHub's cwd
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            target_cwd = Path.home() / "Documents" / "Codex" / today_str / f"mig-{target_id[-6:]}"
+            target_cwd.mkdir(parents=True, exist_ok=True)
+
         title = request.custom_title or f"[{source_session.vendor.value}→codex] {source_session.title}"
+        desktop_meta = self._probe_desktop_identity_and_project(target_home, target_cwd)
 
         events = list(source_session.events)
         compaction_applied = False
@@ -823,120 +906,250 @@ class CodexAdapter(BaseAgentAdapter):
                 events = events[last_comp_idx:]
                 compaction_applied = True
 
-        records: list[dict[str, Any]] = [
+        session_meta_payload: dict[str, Any] = {
+            "session_id": target_id,
+            "id": target_id,
+            "timestamp": now_iso,
+            "cwd": str(target_cwd),
+            "runtime_workspace_roots": [str(target_cwd)],
+            "originator": "Codex Desktop",
+            "cli_version": desktop_meta["cli_version"],
+            "source": "vscode",
+            "thread_source": "user",
+            "model_provider": "openai",
+            "history_mode": "paginated",
+        }
+        if desktop_meta.get("creator_user_id"):
+            session_meta_payload["account_scoped"] = True
+            session_meta_payload["creator_user_id"] = desktop_meta["creator_user_id"]
+        if desktop_meta.get("creator_account_id"):
+            session_meta_payload["creator_account_id"] = desktop_meta["creator_account_id"]
+
+        records: list[dict[str, Any]] = []
+
+        def emit_record(ts: str, rtype: str, payload: dict[str, Any]) -> int:
+            ord_idx = len(records)
+            records.append({"timestamp": ts, "ordinal": ord_idx, "type": rtype, "payload": payload})
+            return ord_idx
+
+        emit_record(now_iso, "session_meta", session_meta_payload)
+        emit_record(now_iso, "event_msg", {"type": "thread_name_updated", "thread_name": title})
+        emit_record(
+            now_iso,
+            "event_msg",
             {
-                "timestamp": fallback_ts,
-                "type": "session_meta",
-                "payload": {
-                    "session_id": target_id,
-                    "id": target_id,
-                    "timestamp": fallback_ts,
-                    "cwd": str(target_cwd),
-                    "originator": "agenthub",
-                    "cli_version": PINNED_CODEX_VERSION,
-                    "source": "cli",
-                    "model_provider": "openai",
-                    "history_mode": "legacy",
-                },
+                "type": "task_started",
+                "turn_id": turn_id,
+                "root_turn_id": turn_id,
+                "started_at": now_iso,
+                "model": desktop_meta["model"],
             },
-            {
-                "timestamp": fallback_ts,
-                "type": "event_msg",
-                "payload": {"type": "thread_name_updated", "thread_name": title},
-            },
-        ]
+        )
 
         warnings: list[str] = []
         generated_ids: deque[str] = deque()
         seen_calls: set[str] = set()
+        pending_call_info: dict[str, tuple[str, dict[str, Any]]] = {}
         thinking_migrated = 0
         tools_translated = 0
 
+        # Items projected into thread_history_1.sqlite so Codex Desktop GUI renders bubbles immediately
+        projected_items: list[tuple[str, int, int, str, dict[str, Any]]] = []
+        first_user_item_id: str | None = None
+        final_agent_item_id: str | None = None
+        first_user_text: str = ""
+        item_seq = 0
+
         for ev in events:
-            ev_ts = valid_rfc3339(ev.timestamp) or fallback_ts
+            item_seq += 1
+            ev_ts = valid_rfc3339(ev.timestamp) or now_iso
+            item_ms = now_ms + item_seq
 
             if ev.kind == EventKind.COMPACTION:
-                records.append(
-                    {
-                        "timestamp": ev_ts,
-                        "type": "compacted",
-                        "payload": {"message": ev.text or "Context compacted prior to migration"},
-                    }
+                summary_txt = (ev.text or "Context compacted prior to migration").strip()
+                ord_idx = emit_record(
+                    ev_ts,
+                    "compacted",
+                    {"message": summary_txt},
                 )
+                comp_id = generate_uuid7(item_ms)
+                projected_items.append(
+                    (comp_id, ord_idx, item_ms, "contextCompaction", {"type": "contextCompaction", "id": comp_id})
+                )
+                if ev.text and not any(e.kind == EventKind.MESSAGE for e in events):
+                    sum_msg_id = f"msg_agenthub_{uuid.uuid4().hex[:20]}"
+                    sum_ord = emit_record(
+                        ev_ts,
+                        "event_msg",
+                        {
+                            "type": "item_completed",
+                            "item": {
+                                "type": "AgentMessage",
+                                "id": sum_msg_id,
+                                "content": [{"type": "Text", "text": summary_txt}],
+                            },
+                        },
+                    )
+                    projected_items.append(
+                        (
+                            sum_msg_id,
+                            sum_ord,
+                            item_ms + 1,
+                            "agentMessage",
+                            {"type": "agentMessage", "moderation": None, "id": sum_msg_id, "text": summary_txt},
+                        )
+                    )
+                    final_agent_item_id = sum_msg_id
                 compaction_applied = True
                 continue
 
             if ev.kind == EventKind.THINKING:
                 if not request.preserve_thinking or not ev.text:
                     continue
-                think_block = f"<thinking>\n{ev.text.strip()}\n</thinking>"
-                records.append(
+                think_txt = ev.text.strip()
+                think_block = f"<thinking>\n{think_txt}\n</thinking>"
+                ord_idx = emit_record(
+                    ev_ts,
+                    "response_item",
                     {
-                        "timestamp": ev_ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": think_block}],
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": think_block}],
+                    },
+                )
+                r_id = f"rs_agenthub_{uuid.uuid4().hex[:16]}"
+                projected_items.append(
+                    (
+                        r_id,
+                        ord_idx,
+                        item_ms,
+                        "reasoning",
+                        {
+                            "type": "reasoning",
+                            "id": r_id,
+                            "summary": [think_txt],
+                            "content": [],
                         },
-                    }
+                    )
                 )
                 thinking_migrated += 1
                 continue
 
             if ev.kind == EventKind.EXTENSION and ev.text:
-                records.append(
+                msg_id = f"msg_agenthub_{uuid.uuid4().hex[:16]}"
+                ord_idx = emit_record(
+                    ev_ts,
+                    "event_msg",
                     {
-                        "timestamp": ev_ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": ev.text}],
+                        "type": "item_completed",
+                        "item": {
+                            "type": "AgentMessage",
+                            "id": msg_id,
+                            "content": [{"type": "Text", "text": ev.text}],
                         },
-                    }
+                    },
                 )
+                projected_items.append(
+                    (msg_id, ord_idx, item_ms, "agentMessage", {"type": "agentMessage", "id": msg_id, "text": ev.text})
+                )
+                final_agent_item_id = msg_id
                 continue
 
             if ev.kind == EventKind.MESSAGE and ev.role in (Role.USER, Role.ASSISTANT):
                 is_asst = ev.role == Role.ASSISTANT
-                role_str = "assistant" if is_asst else "user"
-                ctype = "output_text" if is_asst else "input_text"
-                cblocks: list[dict[str, Any]] = []
-                for mb in ev.media:
-                    u = media_to_codex_url(mb)
-                    if u and not is_asst:
-                        cblocks.append({"type": "input_image", "image_url": u})
-                    elif not u:
-                        warnings.append(f"跳过无法编码为 data URL 的附件: {mb.filename or mb.local_path or 'unknown'}")
-                if ev.text and not (ev.text == "[Image]" and cblocks):
-                    cblocks.append({"type": ctype, "text": ev.text})
-                    records.append(
-                        {
-                            "timestamp": ev_ts,
-                            "type": "event_msg",
-                            "payload": {
-                                "type": "agent_message" if is_asst else "user_message",
-                                "message": ev.text,
+                if not is_asst:
+                    u_id = generate_uuid7(item_ms)
+                    u_content_paginated: list[dict[str, Any]] = []
+                    u_content_wire: list[dict[str, Any]] = []
+                    for mb in ev.media:
+                        u = media_to_codex_url(mb)
+                        if u:
+                            u_content_paginated.append({"type": "image", "image_url": u})
+                            u_content_wire.append({"type": "input_image", "image_url": u})
+                        else:
+                            warnings.append(f"跳过无法编码的附件: {mb.filename or mb.local_path or 'unknown'}")
+                    if ev.text and not (ev.text == "[Image]" and u_content_paginated):
+                        if not first_user_text:
+                            first_user_text = ev.text.strip()
+                        u_content_paginated.append({"type": "text", "text": ev.text, "text_elements": []})
+                        u_content_wire.append({"type": "input_text", "text": ev.text})
+                    if u_content_paginated:
+                        ord_idx = emit_record(
+                            ev_ts,
+                            "event_msg",
+                            {
+                                "type": "item_completed",
+                                "item": {"type": "UserMessage", "id": u_id, "content": u_content_paginated},
                             },
-                        }
-                    )
-                if cblocks:
-                    records.append(
-                        {
-                            "timestamp": ev_ts,
-                            "type": "response_item",
-                            "payload": {"type": "message", "role": role_str, "content": cblocks},
-                        }
-                    )
+                        )
+                        emit_record(
+                            ev_ts,
+                            "response_item",
+                            {"type": "message", "role": "user", "content": u_content_wire},
+                        )
+                        projected_items.append(
+                            (
+                                u_id,
+                                ord_idx,
+                                item_ms,
+                                "userMessage",
+                                {
+                                    "type": "userMessage",
+                                    "id": u_id,
+                                    "clientId": str(uuid.uuid4()),
+                                    "content": u_content_paginated,
+                                },
+                            )
+                        )
+                        if first_user_item_id is None:
+                            first_user_item_id = u_id
+                else:
+                    if ev.text:
+                        a_id = f"msg_agenthub_{uuid.uuid4().hex[:20]}"
+                        ord_idx = emit_record(
+                            ev_ts,
+                            "event_msg",
+                            {
+                                "type": "item_completed",
+                                "item": {
+                                    "type": "AgentMessage",
+                                    "id": a_id,
+                                    "content": [{"type": "Text", "text": ev.text}],
+                                },
+                            },
+                        )
+                        emit_record(
+                            ev_ts,
+                            "response_item",
+                            {
+                                "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "output_text", "text": ev.text}],
+                            },
+                        )
+                        projected_items.append(
+                            (
+                                a_id,
+                                ord_idx,
+                                item_ms,
+                                "agentMessage",
+                                {
+                                    "type": "agentMessage",
+                                    "moderation": None,
+                                    "id": a_id,
+                                    "text": ev.text,
+                                },
+                            )
+                        )
+                        final_agent_item_id = a_id
                 continue
 
             if ev.kind == EventKind.TOOL_CALL:
-                cid = ev.tool_call_id or f"call_agenthub_{uuid.uuid4().hex}"
+                cid = ev.tool_call_id or f"exec-{uuid.uuid4()}"
                 if not ev.tool_call_id:
                     generated_ids.append(cid)
                 if cid in seen_calls:
-                    cid = f"{cid}_{uuid.uuid4().hex[:6]}"
+                    cid = f"{cid}-{uuid.uuid4().hex[:6]}"
                     generated_ids.append(cid)
                 seen_calls.add(cid)
                 if request.translate_tools:
@@ -946,61 +1159,105 @@ class CodexAdapter(BaseAgentAdapter):
                 else:
                     tname = ev.tool_name or "unknown_tool"
                     tinp = ev.tool_input if isinstance(ev.tool_input, dict) else {"input": ev.tool_input}
-                records.append(
+                pending_call_info[cid] = (tname, tinp)
+                emit_record(
+                    ev_ts,
+                    "response_item",
                     {
-                        "timestamp": ev_ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call",
-                            "name": tname,
-                            "arguments": json.dumps(tinp, ensure_ascii=False, separators=(",", ":")),
-                            "call_id": cid,
-                        },
-                    }
+                        "type": "function_call",
+                        "name": tname,
+                        "arguments": json.dumps(tinp, ensure_ascii=False, separators=(",", ":")),
+                        "call_id": cid,
+                    },
                 )
                 continue
 
             if ev.kind == EventKind.TOOL_RESULT:
                 cid = ev.tool_call_id
                 if not cid or cid not in seen_calls:
-                    cid = generated_ids.popleft() if generated_ids else (cid or f"call_orphan_{uuid.uuid4().hex}")
-                out_payload: str | list[dict[str, Any]]
-                if ev.media:
-                    blocks: list[dict[str, Any]] = []
-                    if ev.text:
-                        blocks.append({"type": "input_text", "text": ev.text})
-                    for mb in ev.media:
-                        u = media_to_codex_url(mb)
-                        if u:
-                            blocks.append({"type": "input_image", "image_url": u})
-                    out_payload = blocks if blocks else (ev.text or "")
-                else:
-                    out_payload = ev.text or ""
-                records.append(
+                    cid = generated_ids.popleft() if generated_ids else (cid or f"exec-{uuid.uuid4()}")
+                tname, tinp = pending_call_info.get(cid, (ev.tool_name or "exec_command", {}))
+                out_str = ev.text or ""
+                ord_idx = emit_record(
+                    ev_ts,
+                    "response_item",
                     {
-                        "timestamp": ev_ts,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "function_call_output",
-                            "call_id": cid,
-                            "output": out_payload,
+                        "type": "function_call_output",
+                        "call_id": cid,
+                        "output": out_str,
+                    },
+                )
+                cmd_display = str(
+                    tinp.get("cmd")
+                    or tinp.get("command")
+                    or tinp.get("path")
+                    or f"{tname}({json.dumps(tinp, ensure_ascii=False)[:120]})"
+                )
+                projected_items.append(
+                    (
+                        cid,
+                        ord_idx,
+                        item_ms,
+                        "commandExecution",
+                        {
+                            "type": "commandExecution",
+                            "id": cid,
+                            "pluginId": None,
+                            "scriptPath": None,
+                            "command": cmd_display,
+                            "cwd": str(target_cwd),
+                            "status": "failed" if ev.is_error else "completed",
+                            "commandActions": [],
+                            "aggregatedOutput": out_str,
+                            "exitCode": 1 if ev.is_error else 0,
+                            "durationMs": 0,
                         },
-                    }
+                    )
                 )
 
-        dt = datetime.fromisoformat(fallback_ts.replace("Z", "+00:00")).astimezone(UTC)
-        fname = f"rollout-{dt.strftime('%Y-%m-%dT%H-%M-%S')}-{target_id}.jsonl"
-        out_path = target_home / "sessions" / dt.strftime("%Y") / dt.strftime("%m") / dt.strftime("%d") / fname
-        atomic_write_bytes(out_path, encode_jsonl(records))
+        emit_record(now_iso, "event_msg", {"type": "task_complete", "turn_id": turn_id})
 
-        # Update session_index.jsonl so Codex CLI/Desktop shows the human-readable thread name!
+        dt_local = datetime.now()
+        fname = f"rollout-{dt_local.strftime('%Y-%m-%dT%H-%M-%S')}-{target_id}.jsonl"
+        out_path = (
+            target_home
+            / "sessions"
+            / dt_local.strftime("%Y")
+            / dt_local.strftime("%m")
+            / dt_local.strftime("%d")
+            / fname
+        )
+        jsonl_bytes = encode_jsonl(records)
+        atomic_write_bytes(out_path, jsonl_bytes)
+
+        # 1. Append to session_index.jsonl (for CLI `codex resume`)
         sidx_path = target_home / "session_index.jsonl"
-        idx_entry = json.dumps(
-            {"id": target_id, "thread_name": title, "updated_at": utc_now_iso()},
-            ensure_ascii=False,
-        ) + "\n"
+        idx_entry = (
+            json.dumps({"id": target_id, "thread_name": title, "updated_at": now_iso}, ensure_ascii=False) + "\n"
+        )
         with open(sidx_path, "a", encoding="utf-8") as fp:
             fp.write(idx_entry)
+
+        # 2. Register into Codex Desktop SQLite databases (state_5.sqlite, sqlite/codex.db, thread_history_1.sqlite)
+        self._register_codex_desktop_sqlite(
+            target_home=target_home,
+            target_id=target_id,
+            turn_id=turn_id,
+            out_path=out_path,
+            target_cwd=target_cwd,
+            title=title,
+            first_user_text=first_user_text or title,
+            git_branch=source_session.git_branch or None,
+            now_sec=now_sec,
+            now_ms=now_ms,
+            desktop_meta=desktop_meta,
+            jsonl_byte_len=len(jsonl_bytes),
+            record_count=len(records),
+            projected_items=projected_items,
+            first_user_item_id=first_user_item_id,
+            final_agent_item_id=final_agent_item_id,
+            warnings=warnings,
+        )
 
         return MigrationResult(
             source_vendor=source_session.vendor,
@@ -1015,6 +1272,191 @@ class CodexAdapter(BaseAgentAdapter):
             compaction_applied=compaction_applied,
             warnings=warnings,
         )
+
+    def _register_codex_desktop_sqlite(
+        self,
+        *,
+        target_home: Path,
+        target_id: str,
+        turn_id: str,
+        out_path: Path,
+        target_cwd: Path,
+        title: str,
+        first_user_text: str,
+        git_branch: str | None,
+        now_sec: int,
+        now_ms: int,
+        desktop_meta: dict[str, Any],
+        jsonl_byte_len: int,
+        record_count: int,
+        projected_items: list[tuple[str, int, int, str, dict[str, Any]]],
+        first_user_item_id: str | None,
+        final_agent_item_id: str | None,
+        warnings: list[str],
+    ) -> None:
+        """Write migrated thread metadata & projected items into Codex Desktop's 3 SQLite stores."""
+        import sqlite3
+
+        is_win = self.platform.os_name == "windows"
+        ext_rollout = f"\\\\?\\{out_path.resolve()}" if is_win else str(out_path.resolve())
+        ext_cwd = f"\\\\?\\{target_cwd.resolve()}" if is_win else str(target_cwd.resolve())
+        preview_short = first_user_text[:400]
+
+        # A. state_5.sqlite -> threads
+        state_db = target_home / "state_5.sqlite"
+        if state_db.is_file():
+            try:
+                conn = sqlite3.connect(str(state_db), timeout=10.0)
+                try:
+                    actual_cols = {r[1] for r in conn.execute("PRAGMA table_info('threads')").fetchall()}
+                    candidate_row: dict[str, Any] = {
+                        "id": target_id,
+                        "rollout_path": ext_rollout,
+                        "created_at": now_sec,
+                        "updated_at": now_sec,
+                        "source": "vscode",
+                        "model_provider": "openai",
+                        "cwd": ext_cwd,
+                        "title": preview_short,
+                        "name": title,
+                        "sandbox_policy": '{"type":"disabled"}',
+                        "approval_mode": "never",
+                        "tokens_used": 0,
+                        "has_user_event": 0,
+                        "archived": 0,
+                        "git_branch": git_branch,
+                        "cli_version": desktop_meta["cli_version"],
+                        "first_user_message": preview_short,
+                        "memory_mode": "enabled",
+                        "model": desktop_meta["model"],
+                        "reasoning_effort": "medium",
+                        "created_at_ms": now_ms,
+                        "updated_at_ms": now_ms,
+                        "thread_source": "user",
+                        "preview": preview_short,
+                        "recency_at": now_sec,
+                        "recency_at_ms": now_ms,
+                        "history_mode": "paginated",
+                        "is_pinned": 0,
+                        "project_id": desktop_meta.get("project_id"),
+                        "originator": "Codex Desktop",
+                        "creator_user_id": desktop_meta.get("creator_user_id"),
+                        "creator_account_id": desktop_meta.get("creator_account_id"),
+                    }
+                    filtered = {k: v for k, v in candidate_row.items() if k in actual_cols}
+                    col_list = ", ".join(f'"{k}"' for k in filtered)
+                    placeholders = ", ".join("?" for _ in filtered)
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO threads ({col_list}) VALUES ({placeholders})",
+                        tuple(filtered.values()),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                warnings.append(f"state_5.sqlite 索引写入告警: {exc}")
+
+        # B. sqlite/codex.db -> local_thread_catalog (drives Codex Desktop sidebar & search!)
+        codex_db = target_home / "sqlite" / "codex.db"
+        if codex_db.is_file():
+            try:
+                conn = sqlite3.connect(str(codex_db), timeout=10.0)
+                try:
+                    actual_cols = {
+                        r[1] for r in conn.execute("PRAGMA table_info('local_thread_catalog')").fetchall()
+                    }
+                    seq_row = conn.execute(
+                        "SELECT COALESCE(MAX(observation_sequence), 0) + 1 FROM local_thread_catalog WHERE host_id='local'"
+                    ).fetchone()
+                    next_seq = int(seq_row[0]) if seq_row else 1
+                    cat_row: dict[str, Any] = {
+                        "host_id": "local",
+                        "thread_id": target_id,
+                        "display_title": title,
+                        "source_created_at": float(now_sec),
+                        "source_updated_at": float(now_sec),
+                        "cwd": str(target_cwd.resolve()),
+                        "source_kind": "vscode",
+                        "model_provider": "openai",
+                        "git_branch": git_branch,
+                        "observation_sequence": next_seq,
+                        "missing_candidate": 0,
+                        "thread_source": "user",
+                        "source_recency_at": float(now_sec),
+                        "pending_observed_title": 0,
+                        "project_id": desktop_meta.get("project_id"),
+                    }
+                    filtered = {k: v for k, v in cat_row.items() if k in actual_cols}
+                    col_list = ", ".join(f'"{k}"' for k in filtered)
+                    placeholders = ", ".join("?" for _ in filtered)
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO local_thread_catalog ({col_list}) VALUES ({placeholders})",
+                        tuple(filtered.values()),
+                    )
+                    conn.execute(
+                        "UPDATE local_thread_catalog_sync_state SET watermark_updated_at = MAX(COALESCE(watermark_updated_at, 0), ?), observation_sequence = MAX(observation_sequence, ?) WHERE host_id = 'local'",
+                        (float(now_sec), next_seq),
+                    )
+                    conn.execute(
+                        "UPDATE local_thread_catalog_metadata SET catalog_revision = catalog_revision + 1 WHERE id = 1"
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                warnings.append(f"codex.db 目录索引写入告警: {exc}")
+
+        # C. thread_history_1.sqlite -> thread_turns + thread_items + thread_history_projection_state
+        th_db = target_home / "thread_history_1.sqlite"
+        if th_db.is_file() and projected_items:
+            try:
+                conn = sqlite3.connect(str(th_db), timeout=10.0)
+                try:
+                    turn_cols = {r[1] for r in conn.execute("PRAGMA table_info('thread_turns')").fetchall()}
+                    turn_row: dict[str, Any] = {
+                        "thread_id": target_id,
+                        "turn_id": turn_id,
+                        "rollout_ordinal": 2,
+                        "status": "completed",
+                        "started_at": now_sec,
+                        "completed_at": now_sec,
+                        "duration_ms": 0,
+                        "first_user_item_id": first_user_item_id,
+                        "final_agent_item_id": final_agent_item_id,
+                        "rollout_byte_offset": 0,
+                        "rollout_end_ordinal": record_count - 1,
+                        "rollout_end_byte_offset": jsonl_byte_len,
+                        "root_turn_id": turn_id,
+                    }
+                    t_filt = {k: v for k, v in turn_row.items() if k in turn_cols}
+                    conn.execute(
+                        f"INSERT OR REPLACE INTO thread_turns ({', '.join(t_filt)}) VALUES ({', '.join('?' for _ in t_filt)})",
+                        tuple(t_filt.values()),
+                    )
+                    for item_id, ord_idx, c_ms, itype, iobj in projected_items:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_json, item_type, updated_at_ordinal) "
+                            "VALUES (?,?,?,?,?,?,?,?)",
+                            (
+                                target_id,
+                                turn_id,
+                                item_id,
+                                ord_idx,
+                                c_ms,
+                                json.dumps(iobj, ensure_ascii=False, separators=(",", ":")),
+                                itype,
+                                ord_idx,
+                            ),
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO thread_history_projection_state (thread_id, next_rollout_byte_offset, next_rollout_ordinal) VALUES (?,?,?)",
+                        (target_id, jsonl_byte_len, record_count),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+            except Exception as exc:
+                warnings.append(f"thread_history_1.sqlite 投影写入告警: {exc}")
 
     # =====================================================================
     # Pillar 3: Local Memories

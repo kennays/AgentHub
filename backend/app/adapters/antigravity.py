@@ -530,8 +530,13 @@ class AntigravityAdapter(BaseAgentAdapter):
         target_agy_home = (target_home_override or self.agy_home).expanduser().resolve()
         target_id = str(uuid.uuid4())
         trajectory_id = str(uuid.uuid4())
-        cwd_str = request.target_cwd or source_session.project_path or str(Path.cwd())
-        target_cwd = Path(cwd_str.replace("/", "\\") if ":" in cwd_str else cwd_str)
+        raw_cwd = (request.target_cwd or source_session.project_path or "").strip()
+        has_explicit_cwd = bool(raw_cwd)
+        if has_explicit_cwd:
+            target_cwd = Path(raw_cwd.replace("/", "\\") if ":" in raw_cwd else raw_cwd)
+        else:
+            target_cwd = target_agy_home / "scratch"
+            target_cwd.mkdir(parents=True, exist_ok=True)
         fallback_ts = valid_rfc3339(source_session.created_at) or utc_now_iso()
         title = request.custom_title or f"[{source_session.vendor.value}→antigravity] {source_session.title}"
 
@@ -558,6 +563,10 @@ class AntigravityAdapter(BaseAgentAdapter):
         tools_translated = 0
         warnings: list[str] = []
         gen_call_seq = 0
+        first_user_preview = ""
+        last_user_step_idx = -1
+        user_fts_parts: list[str] = []
+        agent_fts_parts: list[str] = []
 
         def append_db_step(step_type: int, status: int, inner_payload: bytes, extra_meta: bytes = b"") -> int:
             idx = len(db_rows)
@@ -607,6 +616,10 @@ class AntigravityAdapter(BaseAgentAdapter):
                         warnings.append(f"跳过无法落盘的图片附件: {mb.filename or 'image'}")
 
                 user_body = ev.text or ""
+                if user_body.strip():
+                    if not first_user_preview:
+                        first_user_preview = user_body.strip()
+                    user_fts_parts.append(user_body.strip())
                 full_user_step = f"<USER_REQUEST>\n{user_body}\n</USER_REQUEST>"
                 if saved_media_paths:
                     bullets = "\n".join(f"- {p}" for p in saved_media_paths)
@@ -615,6 +628,7 @@ class AntigravityAdapter(BaseAgentAdapter):
                         f"{bullets}\n</ADDITIONAL_METADATA>"
                     )
                 idx = append_db_step(STEP_TYPE_USER_INPUT, STEP_STATUS_DONE, _pb_text(2, user_body or "[Image]"))
+                last_user_step_idx = idx
                 transcript_lines.append(
                     {
                         "step_index": idx,
@@ -646,6 +660,8 @@ class AntigravityAdapter(BaseAgentAdapter):
                 combined_thinking = "\n\n".join(pending_thinking) if pending_thinking else None
                 pending_thinking.clear()
                 visible_text = ev.text or ""
+                if visible_text.strip():
+                    agent_fts_parts.append(visible_text.strip())
                 # Embed thinking header in DB text if present so model context retains reasoning on resume
                 db_text = f"<thinking>\n{combined_thinking}\n</thinking>\n\n{visible_text}".strip() if combined_thinking else visible_text
                 if db_text:
@@ -737,6 +753,7 @@ class AntigravityAdapter(BaseAgentAdapter):
 
         if not any(r[1] == STEP_TYPE_USER_INPUT for r in db_rows):
             idx = append_db_step(STEP_TYPE_USER_INPUT, STEP_STATUS_DONE, _pb_text(2, title))
+            last_user_step_idx = idx
             transcript_lines.insert(
                 0,
                 {
@@ -756,6 +773,7 @@ class AntigravityAdapter(BaseAgentAdapter):
             trajectory_id=trajectory_id,
             started_at=fallback_ts,
             cwd=target_cwd,
+            has_workspace=has_explicit_cwd,
         )
         conv_db_path = target_agy_home / "conversations" / f"{target_id}.db"
         atomic_write_bytes(conv_db_path, db_bytes)
@@ -771,6 +789,23 @@ class AntigravityAdapter(BaseAgentAdapter):
         jsonl_bytes = encode_jsonl(transcript_lines)
         atomic_write_bytes(logs_dir / "transcript.jsonl", jsonl_bytes)
         atomic_write_bytes(logs_dir / "transcript_full.jsonl", jsonl_bytes)
+
+        # 4. Register into Antigravity Desktop sidebar & FTS search index (conversation_summaries.db + agyhub_summaries_proto.pb)
+        self._register_antigravity_desktop_summary(
+            target_agy_home=target_agy_home,
+            conversation_id=target_id,
+            trajectory_id=trajectory_id,
+            title=title,
+            preview=(first_user_preview or title)[:400],
+            step_count=len(db_rows),
+            started_at=fallback_ts,
+            cwd=target_cwd,
+            has_workspace=has_explicit_cwd,
+            last_user_step_idx=max(last_user_step_idx, 0),
+            user_body="\n".join(user_fts_parts),
+            agent_body="\n".join(agent_fts_parts),
+            warnings=warnings,
+        )
 
         return MigrationResult(
             source_vendor=source_session.vendor,
@@ -806,6 +841,35 @@ class AntigravityAdapter(BaseAgentAdapter):
                 return None
         return None
 
+    @staticmethod
+    def _format_antigravity_file_uri(cwd: Path) -> str:
+        """Format Windows/POSIX workspace path into Antigravity Desktop's canonical file URI (e.g. file:///d%3A/Proj)."""
+        norm = str(cwd.resolve()).replace("\\", "/")
+        if len(norm) >= 2 and norm[1] == ":":
+            norm = f"{norm[0].lower()}:{norm[2:]}"
+        return "file:///" + quote(norm.lstrip("/"), safe="/")
+
+    def _build_traj_meta_pb(
+        self,
+        *,
+        conversation_id: str,
+        started_at: str,
+        cwd: Path,
+        has_workspace: bool,
+        project_id: str = "outside-of-project",
+    ) -> bytes:
+        dt = datetime.fromisoformat(started_at.replace("Z", "+00:00")).astimezone(UTC)
+        secs = int(dt.timestamp())
+        nanos = dt.microsecond * 1000
+        ts_pb = _pb_varint(1, secs) + (_pb_varint(2, nanos) if nanos else b"")
+        pb = _pb_bytes(2, ts_pb) + _pb_text(6, conversation_id)
+        if has_workspace:
+            ws_uri = self._format_antigravity_file_uri(cwd)
+            ws_pb = _pb_text(1, ws_uri) + _pb_text(2, ws_uri)
+            pb += _pb_bytes(7, ws_pb)
+        pb += _pb_bytes(9, ts_pb) + _pb_bytes(10, ts_pb) + _pb_text(18, project_id)
+        return pb
+
     def _build_antigravity_sqlite_bytes(
         self,
         rows: list[tuple[int, int, int, bytes, bytes]],
@@ -814,20 +878,15 @@ class AntigravityAdapter(BaseAgentAdapter):
         trajectory_id: str,
         started_at: str,
         cwd: Path,
+        has_workspace: bool = True,
     ) -> bytes:
-        dt = datetime.fromisoformat(started_at.replace("Z", "+00:00")).astimezone(UTC)
-        secs = int(dt.timestamp())
-        nanos = dt.microsecond * 1000
-        ts_pb = _pb_varint(1, secs) + (_pb_varint(2, nanos) if nanos else b"")
-        ws_uri = "file:///" + quote(str(cwd.resolve()).replace("\\", "/").lstrip("/"), safe="/:")
-        ws_pb = _pb_text(1, ws_uri) + _pb_text(2, ws_uri)
-        traj_meta_pb = (
-            _pb_bytes(2, ts_pb)
-            + _pb_text(6, conversation_id)
-            + _pb_bytes(7, ws_pb)
-            + _pb_bytes(9, ts_pb)
-            + _pb_bytes(10, ts_pb)
-            + _pb_text(18, "default-cli-project")
+        proj_id = str(uuid.uuid5(uuid.NAMESPACE_URL, self._format_antigravity_file_uri(cwd))) if has_workspace else "outside-of-project"
+        traj_meta_pb = self._build_traj_meta_pb(
+            conversation_id=conversation_id,
+            started_at=started_at,
+            cwd=cwd,
+            has_workspace=has_workspace,
+            project_id=proj_id,
         )
 
         tmp_dir = tempfile.mkdtemp(prefix="agenthub-agy-build-")
@@ -864,7 +923,8 @@ class AntigravityAdapter(BaseAgentAdapter):
                 CREATE TABLE battle_mode_infos (idx integer, data blob, PRIMARY KEY (idx));
                 """
             )
-            conn.execute("INSERT INTO trajectory_meta VALUES(?,?,4,17)", (trajectory_id, conversation_id))
+            # source=1 matches Antigravity Desktop trajectories
+            conn.execute("INSERT INTO trajectory_meta VALUES(?,?,4,1)", (trajectory_id, conversation_id))
             conn.executemany(
                 "INSERT INTO steps(idx,step_type,status,has_subtrajectory,metadata,step_payload,step_format) "
                 "VALUES(?,?,?,0,?,?,0)",
@@ -887,6 +947,181 @@ class AntigravityAdapter(BaseAgentAdapter):
                 os.rmdir(tmp_dir)
             except OSError:
                 pass
+
+    def _register_antigravity_desktop_summary(
+        self,
+        *,
+        target_agy_home: Path,
+        conversation_id: str,
+        trajectory_id: str,
+        title: str,
+        preview: str,
+        step_count: int,
+        started_at: str,
+        cwd: Path,
+        has_workspace: bool,
+        last_user_step_idx: int,
+        user_body: str,
+        agent_body: str,
+        warnings: list[str],
+    ) -> None:
+        """Register migrated conversation into Antigravity Desktop's conversation_summaries.db + FTS5 + proto cache."""
+        now_dt = datetime.now(UTC)
+        now_sec = int(now_dt.timestamp())
+        now_nanos = now_dt.microsecond * 1000
+        now_ns_total = now_sec * 1_000_000_000 + now_nanos
+        now_sql_dt = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f+00:00")
+
+        ws_uri = self._format_antigravity_file_uri(cwd) if has_workspace else ""
+        ws_uris_json = json.dumps([ws_uri]) if has_workspace else ""
+        project_id = (
+            str(uuid.uuid5(uuid.NAMESPACE_URL, ws_uri)) if has_workspace else "outside-of-project"
+        )
+
+        summaries_db = target_agy_home / "conversation_summaries.db"
+        if summaries_db.is_file():
+            try:
+                conn = sqlite3.connect(str(summaries_db), timeout=10.0)
+                try:
+                    actual_cols = {
+                        r[1] for r in conn.execute("PRAGMA table_info('conversation_summaries')").fetchall()
+                    }
+                    if has_workspace and "workspace_uris" in actual_cols and "project_id" in actual_cols:
+                        existing_proj = conn.execute(
+                            "SELECT project_id FROM conversation_summaries WHERE workspace_uris = ? AND project_id != '' LIMIT 1",
+                            (ws_uris_json,),
+                        ).fetchone()
+                        if existing_proj and existing_proj[0]:
+                            project_id = str(existing_proj[0])
+
+                    mod_pb = _pb_varint(1, now_sec) + (_pb_varint(2, now_nanos) if now_nanos else b"")
+                    start_dt = datetime.fromisoformat(started_at.replace("Z", "+00:00")).astimezone(UTC)
+                    create_pb = _pb_varint(1, int(start_dt.timestamp()))
+                    traj_meta_pb = self._build_traj_meta_pb(
+                        conversation_id=conversation_id,
+                        started_at=started_at,
+                        cwd=cwd,
+                        has_workspace=has_workspace,
+                        project_id=project_id,
+                    )
+                    raw_summary_pb = (
+                        _pb_text(1, title)
+                        + _pb_varint(2, step_count)
+                        + _pb_bytes(3, mod_pb)
+                        + _pb_text(4, trajectory_id)
+                        + _pb_varint(5, 1)
+                        + _pb_bytes(7, create_pb)
+                    )
+                    if has_workspace:
+                        raw_summary_pb += _pb_bytes(9, _pb_text(1, ws_uri))
+                    raw_summary_pb += (
+                        _pb_bytes(10, mod_pb)
+                        + _pb_bytes(15, _pb_text(1, preview))
+                        + _pb_varint(16, last_user_step_idx)
+                        + _pb_bytes(17, traj_meta_pb)
+                    )
+
+                    candidate: dict[str, Any] = {
+                        "conversation_id": conversation_id,
+                        "title": title,
+                        "preview": preview,
+                        "step_count": step_count,
+                        "last_modified_time": now_sql_dt,
+                        "workspace_uris": ws_uris_json,
+                        "status": "CASCADE_RUN_STATUS_IDLE",
+                        "source": "",
+                        "project_id": project_id,
+                        "agent_name": "",
+                        "parent_conversation_id": "",
+                        "nesting_depth": 0,
+                        "battle_id": "",
+                        "winning_conversation_id": "",
+                        "not_fully_idle": 0,
+                        "killed": 0,
+                        "last_user_input_time": now_sql_dt,
+                        "last_user_input_step_index": last_user_step_idx,
+                        "app_data_dir": "antigravity",
+                        "raw_summary": raw_summary_pb,
+                        "group_id": "",
+                    }
+                    filtered = {k: v for k, v in candidate.items() if k in actual_cols}
+                    if filtered:
+                        cols_sql = ", ".join(f'"{k}"' for k in filtered)
+                        ph_sql = ", ".join("?" for _ in filtered)
+                        conn.execute(
+                            f"INSERT OR REPLACE INTO conversation_summaries ({cols_sql}) VALUES ({ph_sql})",
+                            tuple(filtered.values()),
+                        )
+
+                    # Populate FTS5 search table if present
+                    tbls = {
+                        r[0]
+                        for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+                    }
+                    if "conversations_fts" in tbls:
+                        fts_cols = {
+                            r[1] for r in conn.execute("PRAGMA table_info('conversations_fts')").fetchall()
+                        }
+                        ws_label = str(cwd.resolve()) if has_workspace else ""
+                        proj_label = cwd.resolve().name if has_workspace else ""
+                        meta_fts = {
+                            "conversation_id": conversation_id,
+                            "chunk_index": -1,
+                            "chunk_first_step": 0,
+                            "chunk_last_step": 0,
+                            "last_modified_time": now_ns_total,
+                            "step_count": step_count,
+                            "last_step_created_at": now_ns_total,
+                            "archived": 0,
+                            "user_step_byte_offsets": b"",
+                            "agent_step_byte_offsets": b"",
+                            "title": title,
+                            "workspace": ws_label,
+                            "project": proj_label,
+                            "user_body": "",
+                            "agent_body": "",
+                        }
+                        m_filt = {k: v for k, v in meta_fts.items() if k in fts_cols}
+                        if m_filt:
+                            conn.execute(
+                                f"INSERT INTO conversations_fts ({', '.join(m_filt)}) VALUES ({', '.join('?' for _ in m_filt)})",
+                                tuple(m_filt.values()),
+                            )
+                        body_fts = {
+                            "conversation_id": conversation_id,
+                            "chunk_index": 0,
+                            "chunk_first_step": 0,
+                            "chunk_last_step": max(step_count - 1, 0),
+                            "last_modified_time": 0,
+                            "step_count": 0,
+                            "last_step_created_at": 0,
+                            "archived": 0,
+                            "user_step_byte_offsets": b"",
+                            "agent_step_byte_offsets": b"",
+                            "title": "",
+                            "workspace": "",
+                            "project": "",
+                            "user_body": user_body,
+                            "agent_body": agent_body,
+                        }
+                        b_filt = {k: v for k, v in body_fts.items() if k in fts_cols}
+                        if b_filt:
+                            conn.execute(
+                                f"INSERT INTO conversations_fts ({', '.join(b_filt)}) VALUES ({', '.join('?' for _ in b_filt)})",
+                                tuple(b_filt.values()),
+                            )
+                    conn.commit()
+                finally:
+                    conn.close()
+
+                # Append to agyhub_summaries_proto.pb cache if present
+                pb_cache = target_agy_home / "agyhub_summaries_proto.pb"
+                if pb_cache.is_file():
+                    prev_bytes = pb_cache.read_bytes()
+                    cache_entry = _pb_bytes(1, _pb_text(1, conversation_id) + _pb_bytes(2, raw_summary_pb))
+                    atomic_write_bytes(pb_cache, prev_bytes + cache_entry)
+            except Exception as exc:
+                warnings.append(f"Antigravity conversation_summaries.db 索引写入告警: {exc}")
 
     # =====================================================================
     # Pillar 3: Local Memories & Rules

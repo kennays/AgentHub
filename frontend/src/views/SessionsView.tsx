@@ -59,14 +59,18 @@ export function SessionsView({
     }
   };
 
+  const buildDefaultMigTitle = (src: Vendor, dst: Vendor, rawTitle: string) =>
+    `[${VENDOR_NAMES[src]}→${VENDOR_NAMES[dst]}] ${rawTitle}`;
+
   const openMigrateDialog = () => {
     if (!selected) return;
     const crossVendors = (["codex", "claude", "antigravity"] as Vendor[]).filter(
       (v) => v !== selected.vendor,
     );
-    setMigTarget(crossVendors[0]);
+    const firstTarget = crossVendors[0];
+    setMigTarget(firstTarget);
     setMigCwd((selected.project_path || "").replace(/\//g, "\\"));
-    setMigTitle(`[${selected.vendor}→] ${selected.title}`);
+    setMigTitle(buildDefaultMigTitle(selected.vendor, firstTarget, selected.title));
     setMigResult(null);
     setMigOpen(true);
   };
@@ -417,7 +421,14 @@ export function SessionsView({
             <select
               className="ctrl-select"
               value={migTarget}
-              onChange={(e) => setMigTarget(e.target.value as Vendor)}
+              onChange={(e) => {
+                const nextTarget = e.target.value as Vendor;
+                const prevAuto = buildDefaultMigTitle(selected.vendor, migTarget, selected.title);
+                setMigTarget(nextTarget);
+                if (!migTitle.trim() || migTitle === prevAuto) {
+                  setMigTitle(buildDefaultMigTitle(selected.vendor, nextTarget, selected.title));
+                }
+              }}
             >
               {(["codex", "claude", "antigravity"] as Vendor[])
                 .filter((v) => v !== selected.vendor)
@@ -428,12 +439,12 @@ export function SessionsView({
                 ))}
             </select>
 
-            <label style={{ fontSize: 12, fontWeight: 600 }}>目标工作区路径 (cwd)</label>
+            <label style={{ fontSize: 12, fontWeight: 600 }}>目标工作区路径 (cwd，可选)</label>
             <input
               className="ctrl-input"
               value={migCwd}
               onChange={(e) => setMigCwd(e.target.value)}
-              placeholder="例如 D:\UnitopAgent"
+              placeholder="留空将归入目标平台默认临时空间，或输入如 D:\UnitopAgent 归入对应项目"
             />
 
             <label style={{ fontSize: 12, fontWeight: 600 }}>迁移后会话标题</label>
@@ -483,11 +494,25 @@ export function SessionsView({
                 }}
               >
                 <div style={{ color: "var(--success)", fontWeight: 700, marginBottom: 4 }}>
-                  ✅ 迁移完成！事件 {migResult.events_migrated} · 思考 {migResult.thinking_blocks_migrated} · 工具转换{" "}
-                  {migResult.tool_calls_translated}
+                  ✅ 迁移完成（已同步写入桌面端本地目录与搜索索引）！事件 {migResult.events_migrated} · 思考{" "}
+                  {migResult.thinking_blocks_migrated} · 工具转换 {migResult.tool_calls_translated}
                 </div>
                 <div style={{ wordBreak: "break-all" }}>文件: {migResult.target_path}</div>
-                <div style={{ marginTop: 6, fontWeight: 600 }}>点击复制续聊命令：</div>
+                <div
+                  style={{
+                    marginTop: 6,
+                    padding: "6px 8px",
+                    borderRadius: 6,
+                    background: "rgba(245, 158, 11, 0.12)",
+                    border: "1px solid rgba(245, 158, 11, 0.35)",
+                    color: "var(--text-primary)",
+                    lineHeight: 1.5,
+                  }}
+                >
+                  💡 <b>桌面端显示提示</b>：若 {VENDOR_NAMES[migResult.target_vendor]} 桌面客户端当前正处于打开状态，请切回该客户端按{" "}
+                  <code>Ctrl+R</code> 重载窗口（或重启一次客户端），即可在侧边栏和会话搜索中立即看到该对话。
+                </div>
+                <div style={{ marginTop: 6, fontWeight: 600 }}>或点击复制 CLI 续聊命令：</div>
                 <pre
                   style={{
                     margin: "4px 0 0",

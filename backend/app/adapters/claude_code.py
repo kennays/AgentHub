@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -548,8 +549,12 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
 
         target_home = (target_home_override or self.home).expanduser().resolve()
         target_id = str(uuid.uuid4())
-        cwd_str = request.target_cwd or source_session.project_path or str(Path.cwd())
-        target_cwd = Path(cwd_str.replace("/", "\\") if ":" in cwd_str else cwd_str)
+        raw_cwd = (request.target_cwd or source_session.project_path or "").strip()
+        if raw_cwd:
+            target_cwd = Path(raw_cwd.replace("/", "\\") if ":" in raw_cwd else raw_cwd)
+        else:
+            target_cwd = Path.home() / "Documents" / "ClaudeCode"
+            target_cwd.mkdir(parents=True, exist_ok=True)
         fallback_ts = valid_rfc3339(source_session.created_at) or utc_now_iso()
         title = request.custom_title or f"[{source_session.vendor.value}→claude] {source_session.title}"
 
@@ -768,6 +773,28 @@ class ClaudeCodeAdapter(BaseAgentAdapter):
         proj_dir_name = encode_claude_project_dir(target_cwd)
         out_path = target_home / "projects" / proj_dir_name / f"{target_id}.jsonl"
         atomic_write_bytes(out_path, encode_jsonl(emitted))
+
+        # Register into ~/.claude/history.jsonl so Claude Code Desktop & CLI history lists show the migrated session immediately
+        try:
+            hist_path = target_home / "history.jsonl"
+            hist_path.parent.mkdir(parents=True, exist_ok=True)
+            hist_entry = (
+                json.dumps(
+                    {
+                        "display": title,
+                        "pastedContents": {},
+                        "timestamp": int(time.time() * 1000),
+                        "project": str(target_cwd.resolve()),
+                        "sessionId": target_id,
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            with open(hist_path, "a", encoding="utf-8") as fp:
+                fp.write(hist_entry)
+        except Exception as exc:
+            warnings.append(f"history.jsonl 索引追加告警: {exc}")
 
         return MigrationResult(
             source_vendor=source_session.vendor,
