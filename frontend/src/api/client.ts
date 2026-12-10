@@ -1,0 +1,165 @@
+/**
+ * UI-agnostic HTTP Client SDK for AgentHub Backend.
+ * Supports configurable base URL (`VITE_API_BASE` or relative `/api`) for
+ * desktop local mode, separated Vite dev mode, or future remote/cloud gateway mode.
+ */
+
+import type {
+  McpServerItem,
+  MemoryItem,
+  MigrationRequest,
+  MigrationResult,
+  OverviewStats,
+  PluginItem,
+  SchemaDriftNotice,
+  SessionDetail,
+  SessionSummary,
+  SkillItem,
+  SystemStatus,
+  Vendor,
+  VendorPreferences,
+} from "./types";
+
+const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || "";
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${API_BASE}${path}`, {
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+    ...init,
+  });
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const body = await res.json();
+      detail = body.detail || JSON.stringify(body);
+    } catch {
+      // ignore
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const hubApi = {
+  getOverview: () => requestJson<OverviewStats>("/api/overview"),
+
+  reindex: (vendor?: Vendor) =>
+    requestJson<{ ok: boolean; indexed: Record<string, number> }>(
+      `/api/reindex${vendor ? `?vendor=${vendor}` : ""}`,
+      { method: "POST" },
+    ),
+
+  listSessions: (params: {
+    vendor?: string;
+    project?: string;
+    q?: string;
+    include_subagents?: boolean;
+  }) => {
+    const sp = new URLSearchParams();
+    if (params.vendor && params.vendor !== "all") sp.set("vendor", params.vendor);
+    if (params.project) sp.set("project", params.project);
+    if (params.q) sp.set("q", params.q);
+    if (params.include_subagents) sp.set("include_subagents", "true");
+    return requestJson<SessionSummary[]>(`/api/sessions?${sp.toString()}`);
+  },
+
+  getSession: (vendor: Vendor, sessionId: string) =>
+    requestJson<SessionDetail>(`/api/sessions/${vendor}/${encodeURIComponent(sessionId)}`),
+
+  exportUrl: (vendor: Vendor, sessionId: string, fmt: "md" | "json" | "zip") =>
+    `${API_BASE}/api/sessions/${vendor}/${encodeURIComponent(sessionId)}/export?fmt=${fmt}`,
+
+  localMediaUrl: (localPath: string) =>
+    `${API_BASE}/api/local-media?path=${encodeURIComponent(localPath)}`,
+
+  migrateSession: (req: MigrationRequest) =>
+    requestJson<MigrationResult>("/api/migrate", {
+      method: "POST",
+      body: JSON.stringify(req),
+    }),
+
+  listMigrations: () => requestJson<MigrationResult[]>("/api/migrations"),
+
+  listMemories: (vendor?: string) =>
+    requestJson<MemoryItem[]>(
+      vendor && vendor !== "all" ? `/api/memories?vendor=${vendor}` : "/api/memories",
+    ),
+
+  saveMemory: (vendor: Vendor, file_path: string, content: string) =>
+    requestJson<MemoryItem>("/api/memories", {
+      method: "POST",
+      body: JSON.stringify({ vendor, file_path, content }),
+    }),
+
+  deleteMemory: (vendor: Vendor, file_path: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/memories?vendor=${vendor}&file_path=${encodeURIComponent(file_path)}`,
+      { method: "DELETE" },
+    ),
+
+  listSkills: () => requestJson<SkillItem[]>("/api/skills"),
+
+  distributeSkill: (name: string, content: string, target_vendors: Vendor[]) =>
+    requestJson<SkillItem[]>("/api/skills", {
+      method: "POST",
+      body: JSON.stringify({ name, content, target_vendors }),
+    }),
+
+  deleteSkill: (vendor: Vendor, skill_md_path: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/skills?vendor=${vendor}&skill_md_path=${encodeURIComponent(skill_md_path)}`,
+      { method: "DELETE" },
+    ),
+
+  listPlugins: () => requestJson<PluginItem[]>("/api/plugins"),
+
+  togglePlugin: (vendor: Vendor, plugin_name: string, enabled: boolean) =>
+    requestJson<{ ok: boolean }>("/api/plugins/toggle", {
+      method: "POST",
+      body: JSON.stringify({ vendor, plugin_name, enabled }),
+    }),
+
+  listMcpServers: () => requestJson<McpServerItem[]>("/api/mcp"),
+
+  distributeMcpServer: (name: string, config: Record<string, unknown>, target_vendors: Vendor[]) =>
+    requestJson<McpServerItem[]>("/api/mcp", {
+      method: "POST",
+      body: JSON.stringify({ name, config, target_vendors }),
+    }),
+
+  deleteMcpServer: (vendor: Vendor, name: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/mcp?vendor=${vendor}&name=${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ),
+
+  getPreferences: () => requestJson<Record<Vendor, VendorPreferences>>("/api/preferences"),
+
+  updateVendorPreferences: (vendor: Vendor, updates: Record<string, unknown>) =>
+    requestJson<VendorPreferences>(`/api/preferences/${vendor}`, {
+      method: "POST",
+      body: JSON.stringify({ updates }),
+    }),
+
+  broadcastInstructions: (content: string, target_vendors: Vendor[]) =>
+    requestJson<Record<string, VendorPreferences>>("/api/preferences-broadcast-instructions", {
+      method: "POST",
+      body: JSON.stringify({ content, target_vendors }),
+    }),
+
+  getSystemStatus: () => requestJson<SystemStatus>("/api/system/status"),
+
+  getSchemaHealth: () =>
+    requestJson<{ drift_count: number; forward_compat_mode: string; notices: SchemaDriftNotice[] }>(
+      "/api/system/schema-health",
+    ),
+
+  savePathMappings: (mappings: Array<{ label: string; remote_prefix: string; local_prefix: string }>) =>
+    requestJson("/api/system/path-mappings", {
+      method: "POST",
+      body: JSON.stringify(mappings),
+    }),
+};

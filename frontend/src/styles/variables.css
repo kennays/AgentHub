@@ -1,0 +1,258 @@
+/* ---------------------------------------------------------------------------
+ * Design tokens — theme-independent scales (spacing, radius, type, motion).
+ * Color and elevation tokens live in the per-theme blocks below.
+ * ------------------------------------------------------------------------- */
+:root {
+  /* Spacing scale (4px rhythm) */
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 8px;
+  --space-4: 12px;
+  --space-5: 16px;
+  --space-6: 20px;
+  --space-7: 24px;
+  --space-8: 32px;
+
+  /* Corner radii */
+  --radius-xs: 3px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-full: 9999px;
+
+  /* Typography */
+  --font-sans: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --font-family: var(--font-sans); /* legacy alias */
+  --text-2xs: 11px;
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-md: 14px;
+  --text-base: 15px;
+  --text-lg: 17px;
+  --text-xl: 19px;
+
+  /* Motion */
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 260ms;
+  --ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Floating chrome cards */
+  --chrome-gap: var(--space-3);
+  --chrome-radius: var(--radius-lg);
+}
+
+/* Light theme (default) */
+:root,
+[data-theme="light"] {
+  --bg-window: rgba(247, 248, 251, 0.96);
+  --bg-sidebar: rgba(238, 241, 246, 0.96);
+  --bg-explorer: rgba(244, 247, 251, 0.96);
+  --bg-editor: #ffffff;
+  --bg-tab-active: #ffffff;
+  --bg-tab-hover: rgba(20, 35, 55, 0.055);
+  --border: rgba(24, 39, 57, 0.12);
+  --border-subtle: rgba(24, 39, 57, 0.07);
+  --text-primary: #1d1d1f;
+  --text-secondary: #4d5561;
+  --text-tertiary: #626b78;
+  --accent: #0969da;
+  --accent-light: rgba(9, 105, 218, 0.12);
+  --claude: #a74428;
+  --codex: #067453;
+  --antigravity: #4f46e5;
+  --opencode: #087286;
+  --kimi: #0969da;
+  --cursor: #1d65cc;
+  --cc-mirror: #b83280;
+  --pi: #000000;
+  --grok: #27272a;
+  --dsh: #4d6bfe;
+  --mcode: #f23f5d;
+  --copilot: #57666d;
+  --commandcode: #424242;
+  --code-bg: #f1f4f8;
+  --code-text: #24292e;
+  --inline-code-bg: rgba(0, 0, 0, 0.06);
+  --inline-code-text: #d63384;
+  --msg-user-bg: linear-gradient(135deg, rgba(0, 122, 255, 0.08), rgba(88, 86, 214, 0.06));
+  --msg-user-border: rgba(0, 122, 255, 0.12);
+  --msg-user-text: #1d1d1f;
+  --msg-user-muted: #6e6e73;
+  --msg-user-link: #007aff;
+  --msg-user-code-bg: rgba(0, 122, 255, 0.08);
+  --msg-user-code-text: var(--inline-code-text);
+  --msg-user-code-inline-border: rgba(0, 122, 255, 0.12);
+  --msg-user-code-block-bg: rgba(0, 0, 0, 0.065);
+  --msg-user-code-block-border: rgba(0, 122, 255, 0.14);
+  --msg-user-copy-bg: rgba(0, 0, 0, 0.06);
+  --msg-user-copy-hover-bg: rgba(0, 0, 0, 0.12);
+  --msg-user-copy-border: rgba(0, 0, 0, 0.1);
+  --msg-user-copy-text: rgba(0, 0, 0, 0.55);
+  --msg-user-copy-hover-text: #1d1d1f;
+  --msg-user-quote-border: rgba(0, 122, 255, 0.18);
+  --msg-user-hr: rgba(0, 122, 255, 0.12);
+  --msg-user-table-header-bg: rgba(0, 122, 255, 0.06);
+  --msg-user-table-header-border: rgba(0, 122, 255, 0.12);
+  --msg-user-table-header-text: #6e6e73;
+  --msg-user-table-cell-border: rgba(0, 0, 0, 0.08);
+  --msg-user-table-row-hover: rgba(0, 122, 255, 0.04);
+  --msg-bubble-shadow: 0 8px 24px rgba(15, 23, 42, 0.04);
+  --msg-user-shadow: 0 8px 20px rgba(0, 122, 255, 0.08);
+  --msg-command-bg: linear-gradient(135deg, rgba(16, 185, 129, 0.12), rgba(5, 150, 105, 0.08));
+  --msg-command-border: rgba(16, 185, 129, 0.24);
+  --msg-command-shadow: 0 8px 20px rgba(16, 185, 129, 0.08);
+  --msg-assistant-bg: #f6f8fb;
+  --msg-assistant-border: rgba(24, 39, 57, 0.1);
+  --context-menu-bg: #ffffff;
+  --context-menu-shadow: 0 4px 16px rgba(0, 0, 0, 0.12), 0 1px 4px rgba(0, 0, 0, 0.08);
+  --modal-bg: #ffffff;
+  --bg-primary: #ffffff;
+  --sidebar-width: 280px;
+  --scrollbar-thumb: rgba(0, 0, 0, 0.1);
+  --scrollbar-thumb-hover: rgba(0, 0, 0, 0.2);
+  --status-dot: #15803d;
+  --success: #15803d;
+  --danger: #c53030;
+  --danger-hover: #9b2c2c;
+  --danger-strong: #c53030;
+  --danger-strong-border: rgba(197, 48, 48, 0.3);
+  --success-strong: #067453;
+  --warning-amber: #935f00;
+  --accent-secondary: #8b5cf6;
+  --diff-old-bg: #fef2f2;
+  --diff-old-border: #ef4444;
+  --diff-old-text: #991b1b;
+  --diff-new-bg: #f0fdf4;
+  --diff-new-border: #22c55e;
+  --diff-new-text: #166534;
+
+  /* Activity calendar intensity ramp (GitHub-style) */
+  --cal-level-0: #ebedf0;
+  --cal-level-1: #9be9a8;
+  --cal-level-2: #40c463;
+  --cal-level-3: #30a14e;
+  --cal-level-4: #216e39;
+
+  /* Aliases for tokens that were referenced before they were defined */
+  --bg-hover: var(--bg-tab-hover);
+  --bg-subtle: var(--bg-tab-hover);
+  --bg-main: var(--code-bg);
+  --fg: var(--text-primary);
+  --fg-muted: var(--text-secondary);
+  --text-warning: #e5a00d;
+  --accent-rgb: 0, 122, 255;
+
+  /* Elevation scale */
+  --shadow-1: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-2: 0 4px 16px rgba(15, 23, 42, 0.08);
+  --shadow-3: 0 12px 32px rgba(15, 23, 42, 0.12);
+}
+
+/* Dark theme */
+[data-theme="dark"] {
+  --bg-window: rgba(28, 30, 35, 0.96);
+  --bg-sidebar: rgba(35, 38, 44, 0.96);
+  --bg-explorer: rgba(31, 34, 40, 0.96);
+  --bg-editor: #191b20;
+  --bg-tab-active: #191b20;
+  --bg-tab-hover: rgba(255, 255, 255, 0.065);
+  --border: rgba(255, 255, 255, 0.12);
+  --border-subtle: rgba(255, 255, 255, 0.075);
+  --text-primary: #f1f3f5;
+  --text-secondary: #c0c5cd;
+  --text-tertiary: #8a929d;
+  --accent: #58a6ff;
+  --accent-light: rgba(88, 166, 255, 0.14);
+  --claude: #e8956a;
+  --codex: #34d399;
+  --antigravity: #818cf8;
+  --opencode: #22d3ee;
+  --kimi: #4da3ff;
+  --cursor: #60a5fa;
+  --cc-mirror: #f9a8d4;
+  --pi: #ffffff;
+  --grok: #e4e4e7;
+  --dsh: #8ea1ff;
+  --mcode: #ff7b93;
+  --copilot: #a3b6bf;
+  --commandcode: #fff;
+  --code-bg: #22272e;
+  --code-text: #adbac7;
+  --inline-code-bg: rgba(255, 255, 255, 0.1);
+  --inline-code-text: #f0abfc;
+  --msg-user-bg: linear-gradient(135deg, rgba(10, 132, 255, 0.12), rgba(88, 86, 214, 0.08));
+  --msg-user-border: rgba(10, 132, 255, 0.2);
+  --msg-user-text: #ffffff;
+  --msg-user-muted: rgba(255, 255, 255, 0.72);
+  --msg-user-link: #b9dbff;
+  --msg-user-code-bg: rgba(255, 255, 255, 0.14);
+  --msg-user-code-text: #fce4ec;
+  --msg-user-code-inline-border: rgba(255, 255, 255, 0.12);
+  --msg-user-code-block-bg: #22272e;
+  --msg-user-code-block-border: rgba(255, 255, 255, 0.1);
+  --msg-user-copy-bg: rgba(255, 255, 255, 0.08);
+  --msg-user-copy-hover-bg: rgba(255, 255, 255, 0.16);
+  --msg-user-copy-border: rgba(255, 255, 255, 0.12);
+  --msg-user-copy-text: rgba(255, 255, 255, 0.78);
+  --msg-user-copy-hover-text: #ffffff;
+  --msg-user-quote-border: rgba(255, 255, 255, 0.22);
+  --msg-user-hr: rgba(255, 255, 255, 0.16);
+  --msg-user-table-header-bg: rgba(255, 255, 255, 0.12);
+  --msg-user-table-header-border: rgba(255, 255, 255, 0.18);
+  --msg-user-table-header-text: rgba(255, 255, 255, 0.84);
+  --msg-user-table-cell-border: rgba(255, 255, 255, 0.16);
+  --msg-user-table-row-hover: rgba(255, 255, 255, 0.06);
+  --msg-bubble-shadow: 0 12px 30px rgba(0, 0, 0, 0.22);
+  --msg-user-shadow: 0 12px 28px rgba(10, 132, 255, 0.14);
+  --msg-command-bg: linear-gradient(135deg, rgba(52, 211, 153, 0.16), rgba(16, 185, 129, 0.08));
+  --msg-command-border: rgba(52, 211, 153, 0.28);
+  --msg-command-shadow: 0 12px 28px rgba(16, 185, 129, 0.12);
+  --msg-assistant-bg: #2a2c32;
+  --msg-assistant-border: rgba(255, 255, 255, 0.09);
+  --context-menu-bg: #2c2c2e;
+  --context-menu-shadow: 0 4px 16px rgba(0, 0, 0, 0.4), 0 1px 4px rgba(0, 0, 0, 0.3);
+  --modal-bg: #2c2c2e;
+  --bg-primary: #1e1e1e;
+  --scrollbar-thumb: rgba(255, 255, 255, 0.12);
+  --scrollbar-thumb-hover: rgba(255, 255, 255, 0.2);
+  --status-dot: #30d158;
+  --success: #22c55e;
+  --danger: #f56565;
+  --danger-hover: #e53e3e;
+  --danger-strong: #f87171;
+  --danger-strong-border: rgba(248, 113, 113, 0.3);
+  --success-strong: #34d399;
+  --warning-amber: #f59e0b;
+  --accent-secondary: #8b5cf6;
+  --diff-old-bg: rgba(239, 68, 68, 0.12);
+  --diff-old-border: #f87171;
+  --diff-old-text: #fca5a5;
+  --diff-new-bg: rgba(34, 197, 94, 0.12);
+  --diff-new-border: #4ade80;
+  --diff-new-text: #86efac;
+
+  /* Activity calendar intensity ramp (GitHub-style, dark) */
+  --cal-level-0: rgba(255, 255, 255, 0.06);
+  --cal-level-1: #0e4429;
+  --cal-level-2: #006d32;
+  --cal-level-3: #26a641;
+  --cal-level-4: #39d353;
+
+  /* Aliases for tokens that were referenced before they were defined */
+  --bg-hover: var(--bg-tab-hover);
+  --bg-subtle: var(--bg-tab-hover);
+  --bg-main: var(--code-bg);
+  --fg: var(--text-primary);
+  --fg-muted: var(--text-secondary);
+  --text-warning: #f0b429;
+  --accent-rgb: 88, 166, 255;
+
+  /* Elevation scale */
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-2: 0 4px 16px rgba(0, 0, 0, 0.35);
+  --shadow-3: 0 12px 32px rgba(0, 0, 0, 0.45);
+}

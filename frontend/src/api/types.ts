@@ -1,0 +1,220 @@
+/**
+ * Decoupled TypeScript API Contracts between Frontend UI and FastAPI Backend.
+ * Swapping or rewriting the UI layer never requires changing these API types.
+ */
+
+export type Vendor = "codex" | "claude" | "antigravity";
+
+export type EventKind =
+  | "message"
+  | "thinking"
+  | "tool_call"
+  | "tool_result"
+  | "compaction"
+  | "subagent"
+  | "system"
+  | "extension";
+
+export interface MediaBlock {
+  media_type: string;
+  data_url?: string | null;
+  remote_url?: string | null;
+  local_path?: string | null;
+  filename?: string | null;
+}
+
+export interface IREvent {
+  index: number;
+  kind: EventKind;
+  role: "user" | "assistant" | "system" | "tool";
+  timestamp?: string | null;
+  text?: string | null;
+  tool_name?: string | null;
+  canonical_tool?: string | null;
+  tool_call_id?: string | null;
+  tool_input?: Record<string, unknown> | string | null;
+  is_error: boolean;
+  media: MediaBlock[];
+  compaction_meta: Record<string, unknown>;
+  provenance: Record<string, unknown>;
+  extra_fields: Record<string, unknown>;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  total_cost_usd?: number | null;
+}
+
+export interface SessionSummary {
+  id: string;
+  vendor: Vendor;
+  title: string;
+  project_path: string;
+  project_name: string;
+  git_branch: string;
+  model: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+  event_count: number;
+  message_count: number;
+  tool_call_count: number;
+  thinking_count: number;
+  compaction_count: number;
+  extension_count: number;
+  has_media: boolean;
+  is_subagent: boolean;
+  parent_session_id?: string | null;
+  source_path: string;
+  storage_channel: string;
+  snippet: string;
+  device_id: string;
+  sync_revision: number;
+  content_hash: string;
+}
+
+export interface SessionDetail extends SessionSummary {
+  cli_version: string;
+  token_usage: TokenUsage;
+  subagent_ids: string[];
+  artifacts: string[];
+  events: IREvent[];
+}
+
+export interface OverviewStats {
+  total_sessions: number;
+  sessions_by_vendor: Record<string, number>;
+  projects: string[];
+  memories_count: number;
+  skills_count: number;
+  plugins_count: number;
+  mcp_count: number;
+}
+
+export interface MigrationRequest {
+  source_vendor: Vendor;
+  source_session_id: string;
+  target_vendor: Vendor;
+  target_cwd?: string | null;
+  compaction_strategy: "active_window" | "full_history";
+  preserve_thinking: boolean;
+  translate_tools: boolean;
+  custom_title?: string | null;
+}
+
+export interface MigrationResult {
+  source_vendor: Vendor;
+  source_session_id: string;
+  target_vendor: Vendor;
+  target_session_id: string;
+  target_path: string;
+  resume_command: string;
+  events_migrated: number;
+  thinking_blocks_migrated: number;
+  tool_calls_translated: number;
+  compaction_applied: boolean;
+  warnings: string[];
+  created_at?: string;
+  device_id?: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  vendor: Vendor;
+  scope: string;
+  project_path: string;
+  title: string;
+  file_path: string;
+  content: string;
+  updated_at?: string | null;
+  size_bytes: number;
+  writable: boolean;
+}
+
+export interface SkillItem {
+  id: string;
+  name: string;
+  vendor: Vendor;
+  scope: string;
+  description: string;
+  dir_path: string;
+  skill_md_path: string;
+  content: string;
+  supporting_files: string[];
+  enabled: boolean;
+  writable: boolean;
+}
+
+export interface PluginItem {
+  id: string;
+  name: string;
+  vendor: Vendor;
+  display_name: string;
+  version: string;
+  description: string;
+  enabled: boolean;
+  path: string;
+  capabilities: string[];
+}
+
+export interface McpServerItem {
+  id: string;
+  name: string;
+  vendor: Vendor;
+  scope: string;
+  transport: string;
+  command?: string | null;
+  args: string[];
+  url?: string | null;
+  cwd?: string | null;
+  env_keys: string[];
+  header_keys: string[];
+  enabled: boolean;
+  source_path: string;
+}
+
+export interface VendorPreferences {
+  vendor: Vendor;
+  config_path: string;
+  instructions_path: string;
+  instructions_content: string;
+  model: string;
+  reasoning_effort: string;
+  theme: string;
+  auto_compact?: boolean | null;
+  sandbox_mode: string;
+  approval_policy: string;
+  raw_settings: Record<string, unknown>;
+}
+
+export interface SchemaDriftNotice {
+  vendor: string;
+  component: string;
+  kind: string;
+  identifier: string;
+  sample_keys: string[];
+  source_hint: string;
+  count: number;
+  first_seen_at: string;
+}
+
+export interface SystemStatus {
+  os: string;
+  python_executable: string;
+  python_version: string;
+  device_id: string;
+  account: {
+    authenticated: boolean;
+    tier: string;
+    device_id: string;
+    os_name: string;
+    enabled_cloud_features: string[];
+  };
+  cloud_sync_connected: boolean;
+  registered_vendors: string[];
+  detected_paths: Record<string, string>;
+  path_mappings: Array<{ id?: number; label: string; remote_prefix: string; local_prefix: string }>;
+  recent_commands: Array<{ command_id: string; action: string; origin: string; requested_at: string; status: string }>;
+}

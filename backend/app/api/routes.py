@@ -1,0 +1,293 @@
+"""FastAPI REST endpoints covering all 5 AgentHub pillars."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from pydantic import BaseModel, Field
+
+from app.models.ir import MigrationRequest, Vendor
+from app.services.exporter import build_session_zip_bundle, render_session_markdown
+from app.services.hub_manager import HubManager
+
+
+class SaveMemoryBody(BaseModel):
+    vendor: Vendor
+    file_path: str
+    content: str
+
+
+class DistributeSkillBody(BaseModel):
+    name: str
+    content: str
+    target_vendors: list[Vendor] = Field(min_length=1)
+    scope: str = "global"
+    project_path: str = ""
+
+
+class TogglePluginBody(BaseModel):
+    vendor: Vendor
+    plugin_name: str
+    enabled: bool
+
+
+class DistributeMcpBody(BaseModel):
+    name: str
+    config: dict[str, Any]
+    target_vendors: list[Vendor] = Field(min_length=1)
+
+
+class UpdatePreferencesBody(BaseModel):
+    updates: dict[str, Any]
+
+
+class BroadcastInstructionsBody(BaseModel):
+    content: str
+    target_vendors: list[Vendor] = Field(min_length=1)
+
+
+def create_api_router(hub: HubManager) -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    # -----------------------------------------------------------------
+    # Overview & Indexing
+    # -----------------------------------------------------------------
+    @router.get("/overview")
+    def get_overview() -> dict[str, Any]:
+        all_sessions = hub.search_sessions(include_subagents=False)
+        by_vendor = {"codex": 0, "claude": 0, "antigravity": 0}
+        projects: set[str] = set()
+        for s in all_sessions:
+            by_vendor[s.vendor.value] = by_vendor.get(s.vendor.value, 0) + 1
+            if s.project_name and s.project_name != "未绑定目录":
+                projects.add(s.project_name)
+        return {
+            "total_sessions": len(all_sessions),
+            "sessions_by_vendor": by_vendor,
+            "projects": sorted(projects),
+            "memories_count": len(hub.list_all_memories()),
+            "skills_count": len(hub.list_all_skills()),
+            "plugins_count": len(hub.list_all_plugins()),
+            "mcp_count": len(hub.list_all_mcp_servers()),
+        }
+
+    @router.post("/reindex")
+    def trigger_reindex(vendor: Vendor | None = None) -> dict[str, Any]:
+        counts = hub.reindex_all([vendor] if vendor else None)
+        return {"ok": True, "indexed": counts}
+
+    # -----------------------------------------------------------------
+    # Pillar 1: Sessions & Search
+    # -----------------------------------------------------------------
+    @router.get("/sessions")
+    def list_sessions(
+        vendor: str | None = Query(default=None),
+        project: str | None = Query(default=None),
+        q: str | None = Query(default=None),
+        include_subagents: bool = Query(default=False),
+    ) -> list[dict[str, Any]]:
+        results = hub.search_sessions(
+            vendor=vendor,
+            project=project,
+            search=q,
+            include_subagents=include_subagents,
+        )
+        return [r.model_dump() for r in results]
+
+    @router.get("/sessions/{vendor}/{session_id}")
+    def get_session_detail(vendor: Vendor, session_id: str, refresh: bool = False) -> dict[str, Any]:
+        sess = hub.get_session(vendor, session_id, refresh=refresh)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return sess.model_dump()
+
+    @router.get("/local-media")
+    def serve_local_media(path: str) -> FileResponse:
+        """Safely serve local attachment images inside agent data directories."""
+        p = Path(path).expanduser().resolve()
+        home = Path.home().resolve()
+        allowed_roots = [
+            home / ".gemini",
+            home / ".codex",
+            home / ".claude",
+        ]
+        if not p.is_file() or not any(str(p).lower().startswith(str(r).lower()) for r in allowed_roots):
+            raise HTTPException(status_code=403, detail="Access denied outside agent directories")
+        return FileResponse(p)
+
+    # -----------------------------------------------------------------
+    # Pillar 2: Export & Strictly Cross-Vendor Context Migration
+    # -----------------------------------------------------------------
+    @router.get("/sessions/{vendor}/{session_id}/export")
+    def export_session(
+        vendor: Vendor,
+        session_id: str,
+        fmt: str = Query(default="md", pattern="^(md|json|zip)$"),
+        include_thinking: bool = True,
+        include_tools: bool = True,
+    ) -> Response:
+        sess = hub.get_session(vendor, session_id)
+        if not sess:
+            raise HTTPException(status_code=404, detail="Session not found")
+        safe_stem = f"{vendor.value}_{session_id[:8]}"
+        if fmt == "md":
+            md = render_session_markdown(sess, include_thinking=include_thinking, include_tools=include_tools)
+            return PlainTextResponse(
+                md,
+                media_type="text/markdown; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{quote(safe_stem)}.md"'},
+            )
+        if fmt == "json":
+            return Response(
+                sess.model_dump_json(indent=2).encode("utf-8"),
+                media_type="application/json; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{quote(safe_stem)}.ir.json"'},
+            )
+        zbytes = build_session_zip_bundle(sess)
+        return Response(
+            zbytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{quote(safe_stem)}_bundle.zip"'},
+        )
+
+    @router.post("/migrate")
+    def migrate_session(req: MigrationRequest) -> dict[str, Any]:
+        try:
+            res = hub.migrate_session(req)
+            return res.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.get("/migrations")
+    def list_migration_history() -> list[dict[str, Any]]:
+        return hub.db.list_migrations()
+
+    # -----------------------------------------------------------------
+    # Pillar 3: Local Memories
+    # -----------------------------------------------------------------
+    @router.get("/memories")
+    def list_memories(vendor: Vendor | None = None) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in hub.list_all_memories(vendor)]
+
+    @router.post("/memories")
+    def save_memory(body: SaveMemoryBody) -> dict[str, Any]:
+        try:
+            item = hub.save_memory(body.vendor, body.file_path, body.content)
+            return item.model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/memories")
+    def delete_memory(vendor: Vendor, file_path: str) -> dict[str, Any]:
+        ok = hub.delete_memory(vendor, file_path)
+        if not ok:
+            raise HTTPException(status_code=400, detail="无法删除该记忆文件")
+        return {"ok": True}
+
+    # -----------------------------------------------------------------
+    # Pillar 4: Skills, Plugins & MCP Servers
+    # -----------------------------------------------------------------
+    @router.get("/skills")
+    def list_skills(vendor: Vendor | None = None) -> list[dict[str, Any]]:
+        return [s.model_dump() for s in hub.list_all_skills(vendor)]
+
+    @router.post("/skills")
+    def save_or_distribute_skill(body: DistributeSkillBody) -> list[dict[str, Any]]:
+        try:
+            saved = hub.save_or_distribute_skill(
+                body.name,
+                body.content,
+                body.target_vendors,
+                scope=body.scope,
+                project_path=body.project_path,
+            )
+            return [s.model_dump() for s in saved]
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @router.delete("/skills")
+    def delete_skill(vendor: Vendor, skill_md_path: str) -> dict[str, Any]:
+        ok = hub.delete_skill(vendor, skill_md_path)
+        if not ok:
+            raise HTTPException(status_code=400, detail="系统内置或受保护的 Skill 不可删除")
+        return {"ok": True}
+
+    @router.get("/plugins")
+    def list_plugins(vendor: Vendor | None = None) -> list[dict[str, Any]]:
+        return [p.model_dump() for p in hub.list_all_plugins(vendor)]
+
+    @router.post("/plugins/toggle")
+    def toggle_plugin(body: TogglePluginBody) -> dict[str, Any]:
+        ok = hub.toggle_plugin(body.vendor, body.plugin_name, body.enabled)
+        return {"ok": ok}
+
+    @router.get("/mcp")
+    def list_mcp_servers(vendor: Vendor | None = None) -> list[dict[str, Any]]:
+        return [m.model_dump() for m in hub.list_all_mcp_servers(vendor)]
+
+    @router.post("/mcp")
+    def distribute_mcp(body: DistributeMcpBody) -> list[dict[str, Any]]:
+        saved = hub.distribute_mcp_server(body.name, body.config, body.target_vendors)
+        return [s.model_dump() for s in saved]
+
+    @router.delete("/mcp")
+    def delete_mcp(vendor: Vendor, name: str) -> dict[str, Any]:
+        ok = hub.delete_mcp_server(vendor, name)
+        if not ok:
+            raise HTTPException(status_code=404, detail="未找到全局 MCP 配置项")
+        return {"ok": True}
+
+    # -----------------------------------------------------------------
+    # Pillar 5: Personal Preferences & Global Instructions
+    # -----------------------------------------------------------------
+    @router.get("/preferences")
+    def get_preferences() -> dict[str, Any]:
+        return {k: v.model_dump() for k, v in hub.get_all_preferences().items()}
+
+    @router.post("/preferences/{vendor}")
+    def update_preferences(vendor: Vendor, body: UpdatePreferencesBody) -> dict[str, Any]:
+        updated = hub.update_vendor_preferences(vendor, body.updates)
+        return updated.model_dump()
+
+    @router.post("/preferences-broadcast-instructions")
+    def broadcast_instructions(body: BroadcastInstructionsBody) -> dict[str, Any]:
+        res = hub.broadcast_global_instructions(body.content, body.target_vendors)
+        return {k: v.model_dump() for k, v in res.items()}
+
+    # -----------------------------------------------------------------
+    # System Architecture, Schema Evolution Monitor & Cloud/Command Seams
+    # -----------------------------------------------------------------
+    @router.get("/system/status")
+    def get_system_status() -> dict[str, Any]:
+        return hub.get_system_status()
+
+    @router.get("/system/schema-health")
+    def get_schema_health() -> dict[str, Any]:
+        return hub.get_schema_health()
+
+    @router.post("/system/reload-tool-specs")
+    def reload_tool_specs() -> dict[str, Any]:
+        return hub.reload_tool_specs()
+
+    @router.post("/system/path-mappings")
+    def save_path_mappings(mappings: list[dict[str, str]]) -> list[dict[str, Any]]:
+        return hub.db.save_path_mappings(mappings)
+
+    @router.post("/command")
+    def execute_command_bus(body: dict[str, Any]) -> Any:
+        try:
+            return hub.dispatch_command(
+                str(body.get("action") or ""),
+                body.get("payload") or {},
+                origin=str(body.get("origin") or "rest_api"),
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return router
