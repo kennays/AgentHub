@@ -13,6 +13,7 @@ frontend/dist/
 
 # Local reference clones & runtime data
 .oss_refs/
+local/.env.local
 data/
 *.sqlite
 *.sqlite-shm

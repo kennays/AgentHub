@@ -147,7 +147,6 @@ export function App() {
           )}
         </div>
         <div style={{ display: "flex", gap: 14 }}>
-          <span>Runtime: Conda (agenthub)</span>
           <span>UI: React + Vite (SessionView Theme · {theme})</span>
         </div>
       </footer>
