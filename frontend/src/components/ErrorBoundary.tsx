@@ -1,5 +1,12 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { AlertOctagon, RotateCcw } from "lucide-react";
 import { reportFrontendLog } from "../api/logger";
+import { enUS } from "../i18n/locales/en-US";
+import { jaJP } from "../i18n/locales/ja-JP";
+import { koKR } from "../i18n/locales/ko-KR";
+import { zhCN } from "../i18n/locales/zh-CN";
+import { zhTW } from "../i18n/locales/zh-TW";
+import type { LocaleId } from "../i18n/types";
 
 interface Props {
   children: ReactNode;
@@ -8,6 +15,16 @@ interface Props {
 interface State {
   hasError: boolean;
   errorMsg: string;
+}
+
+function getFallbackStrings() {
+  try {
+    const loc = (localStorage.getItem("agenthub.locale") || "zh-CN") as LocaleId;
+    const map = { "zh-CN": zhCN, "en-US": enUS, "zh-TW": zhTW, "ja-JP": jaJP, "ko-KR": koKR };
+    return (map[loc] || zhCN).app.errorBoundary;
+  } catch {
+    return zhCN.app.errorBoundary;
+  }
 }
 
 export class ErrorBoundary extends Component<Props, State> {
@@ -28,6 +45,7 @@ export class ErrorBoundary extends Component<Props, State> {
 
   render(): ReactNode {
     if (this.state.hasError) {
+      const copy = getFallbackStrings();
       return (
         <div
           style={{
@@ -35,36 +53,37 @@ export class ErrorBoundary extends Component<Props, State> {
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
-            background: "var(--bg-app, #0f1117)",
-            color: "var(--text-primary, #e6edf3)",
+            background: "var(--bg-app, #0d0f13)",
+            color: "var(--text-primary, #eef1f6)",
             padding: 24,
           }}
         >
-          <div
-            style={{
-              maxWidth: 540,
-              padding: 24,
-              borderRadius: 12,
-              border: "1px solid var(--danger, #ef4444)",
-              background: "var(--bg-sidebar, #161b22)",
-              display: "flex",
-              flexDirection: "column",
-              gap: 12,
-            }}
-          >
-            <strong style={{ fontSize: 16 }}>⚠️ 界面渲染发生异常（已自动记录至本地日志中心）</strong>
-            <div style={{ fontSize: 12.5, opacity: 0.85, wordBreak: "break-word" }}>
+          <div className="ui-card" style={{ maxWidth: 540, borderColor: "var(--danger-border)" }}>
+            <div className="ui-card-title" style={{ color: "var(--danger-text)" }}>
+              <AlertOctagon size={18} />
+              <span>{copy.title}</span>
+            </div>
+            <div
+              style={{
+                fontSize: "var(--text-xs)",
+                fontFamily: "var(--font-mono)",
+                background: "var(--bg-code)",
+                padding: "10px 12px",
+                borderRadius: "var(--radius-sm)",
+                wordBreak: "break-word",
+              }}
+            >
               {this.state.errorMsg}
             </div>
-            <div style={{ fontSize: 12, opacity: 0.7 }}>
-              详细堆栈已写入 <code>logs/error.log</code> 与 <code>logs/agenthub.jsonl</code>。
-            </div>
+            <div className="ui-card-desc">{copy.logHint}</div>
             <div>
               <button
-                className="ctrl-btn ctrl-btn-primary"
+                type="button"
+                className="ui-btn ui-btn-md ui-btn-primary"
                 onClick={() => this.setState({ hasError: false, errorMsg: "" })}
               >
-                重试恢复界面
+                <RotateCcw size={13} />
+                <span>{copy.retryBtn}</span>
               </button>
             </div>
           </div>

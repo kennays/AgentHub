@@ -1,0 +1,204 @@
+import { useEffect, useState } from "react";
+import { BookOpen, Code2, Eye, Lock, Save, Trash2 } from "lucide-react";
+import { hubApi } from "../../api/client";
+import type { MemoryItem } from "../../api/types";
+import { MarkdownRenderer } from "../../components/MarkdownRenderer";
+import {
+  Badge,
+  Button,
+  EmptyState,
+  SegmentedControl,
+  useConfirm,
+  useToast,
+  VendorBadge,
+} from "../../components/ui";
+import { useI18n } from "../../i18n/I18nProvider";
+import { CreateMemoryModal } from "./CreateMemoryModal";
+import { MemorySidebar } from "./MemorySidebar";
+
+export function MemoriesView() {
+  const { t, fmt } = useI18n();
+  const toast = useToast();
+  const confirm = useConfirm();
+
+  const [vendor, setVendor] = useState<string>("all");
+  const [filter, setFilter] = useState<string>("");
+  const [items, setItems] = useState<MemoryItem[]>([]);
+  const [selected, setSelected] = useState<MemoryItem | null>(null);
+  const [draft, setDraft] = useState<string>("");
+  const [editorMode, setEditorMode] = useState<"edit" | "preview">("edit");
+  const [saving, setSaving] = useState<boolean>(false);
+  const [createOpen, setCreateOpen] = useState<boolean>(false);
+
+  const reload = async () => {
+    const list = await hubApi.listMemories(vendor);
+    setItems(list);
+  };
+
+  useEffect(() => {
+    reload().catch((e: Error) => toast.error(e.message));
+  }, [vendor]);
+
+  const filtered = items.filter(
+    (m) =>
+      !filter ||
+      m.title.toLowerCase().includes(filter.toLowerCase()) ||
+      m.content.toLowerCase().includes(filter.toLowerCase()) ||
+      m.project_path.toLowerCase().includes(filter.toLowerCase()),
+  );
+
+  const isDirty = Boolean(selected && draft !== selected.content);
+
+  const handleSave = async () => {
+    if (!selected || !selected.writable) return;
+    setSaving(true);
+    try {
+      const saved = await hubApi.saveMemory(selected.vendor, selected.file_path, draft);
+      setSelected(saved);
+      setDraft(saved.content);
+      toast.success(t.memories.savedToast);
+      await reload();
+    } catch (e: unknown) {
+      toast.error(fmt(t.memories.saveFailedToast, { error: (e as Error).message }));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    if (!selected || !selected.writable) return;
+    const ok = await confirm({
+      title: t.memories.deleteConfirmTitle,
+      description: fmt(t.memories.deleteConfirmDesc, { title: selected.title }),
+      danger: true,
+    });
+    if (!ok) return;
+
+    try {
+      await hubApi.deleteMemory(selected.vendor, selected.file_path);
+      setSelected(null);
+      setDraft("");
+      toast.success(t.memories.deletedToast);
+      await reload();
+    } catch (e: unknown) {
+      toast.error(fmt(t.memories.deleteFailedToast, { error: (e as Error).message }));
+    }
+  };
+
+  return (
+    <>
+      <MemorySidebar
+        vendor={vendor}
+        onVendorChange={setVendor}
+        filter={filter}
+        onFilterChange={setFilter}
+        items={filtered}
+        selectedPath={selected?.file_path || null}
+        onSelect={(m) => {
+          setSelected(m);
+          setDraft(m.content);
+          if (!m.writable) setEditorMode("preview");
+        }}
+        onOpenCreate={() => setCreateOpen(true)}
+      />
+
+      <main className="ah-canvas">
+        {!selected ? (
+          <EmptyState
+            icon={<BookOpen size={20} />}
+            title={t.memories.emptySelectTitle}
+            description={t.memories.emptySelectDesc}
+          />
+        ) : (
+          <>
+            <header className="ah-canvas-header">
+              <div className="ah-canvas-header-main">
+                <div className="ah-canvas-title-row">
+                  <VendorBadge vendor={selected.vendor} />
+                  <span className="ah-canvas-title">{selected.title}</span>
+                  {!selected.writable && (
+                    <Badge tone="warning">
+                      <Lock size={10.5} />
+                      <span>{t.common.readOnly}</span>
+                    </Badge>
+                  )}
+                  {isDirty && <Badge tone="accent">{t.common.unsaved}</Badge>}
+                </div>
+                <div className="ah-canvas-subtitle">
+                  <code style={{ fontSize: 11 }}>{selected.file_path}</code>
+                </div>
+              </div>
+
+              <div className="ah-canvas-actions">
+                <SegmentedControl<"edit" | "preview">
+                  value={editorMode}
+                  onChange={setEditorMode}
+                  options={[
+                    { value: "edit", label: t.memories.modeEdit, icon: <Code2 size={12} /> },
+                    { value: "preview", label: t.memories.modePreview, icon: <Eye size={12} /> },
+                  ]}
+                />
+
+                {selected.writable && (
+                  <>
+                    <Button variant="danger" icon={<Trash2 size={13} />} onClick={handleDelete}>
+                      {t.common.delete}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      icon={<Save size={13} />}
+                      loading={saving}
+                      disabled={!isDirty}
+                      onClick={handleSave}
+                    >
+                      {t.memories.saveBtn}
+                    </Button>
+                  </>
+                )}
+              </div>
+            </header>
+
+            {!selected.writable && (
+              <div style={{ padding: "12px 20px 0" }}>
+                <div className="ui-callout ui-callout-warning">
+                  <Lock size={14} color="var(--warning-text)" style={{ flexShrink: 0, marginTop: 2 }} />
+                  <span>{t.memories.readOnlyBanner}</span>
+                </div>
+              </div>
+            )}
+
+            {editorMode === "edit" ? (
+              <div style={{ flex: 1, padding: "16px 20px 20px", display: "flex", minHeight: 0 }}>
+                <textarea
+                  className="ui-textarea"
+                  style={{ flex: 1, height: "100%", resize: "none" }}
+                  value={draft}
+                  readOnly={!selected.writable}
+                  onChange={(e) => setDraft(e.target.value)}
+                />
+              </div>
+            ) : (
+              <div className="ah-canvas-scroll">
+                <div className="ui-card" style={{ maxWidth: 920, margin: "0 auto" }}>
+                  <MarkdownRenderer content={draft} />
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      <CreateMemoryModal
+        open={createOpen}
+        items={items}
+        onClose={() => setCreateOpen(false)}
+        onCreated={async (created) => {
+          await reload();
+          setSelected(created);
+          setDraft(created.content);
+          setEditorMode("edit");
+        }}
+      />
+    </>
+  );
+}

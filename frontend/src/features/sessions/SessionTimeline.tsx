@@ -1,0 +1,256 @@
+import { useMemo } from "react";
+import {
+  Bot,
+  Brain,
+  ChevronRight,
+  ImageOff,
+  Minimize2,
+  Settings2,
+  Sparkles,
+  Terminal,
+  User,
+  Wrench,
+} from "lucide-react";
+import { hubApi } from "../../api/client";
+import type { IREvent, MediaBlock } from "../../api/types";
+import { MarkdownRenderer } from "../../components/MarkdownRenderer";
+import { Badge } from "../../components/ui";
+import { useI18n } from "../../i18n/I18nProvider";
+
+function resolveMediaSrc(m: MediaBlock): string {
+  if (m.asset_id) return hubApi.mediaAssetUrl(m.asset_id);
+  if (m.data_url) return m.data_url;
+  if (m.remote_url) return m.remote_url;
+  if (m.extra_fields?.missing_on_disk) return "";
+  return m.local_path ? hubApi.localMediaUrl(m.local_path) : "";
+}
+
+export function SessionTimeline({
+  events,
+  showThinking,
+  showTools,
+}: {
+  events: IREvent[];
+  showThinking: boolean;
+  showTools: boolean;
+}) {
+  const { t, fmt, formatShortTime } = useI18n();
+
+  const timelineItems = useMemo(() => {
+    const resMap = new Map<string, { ev: IREvent; idx: number }>();
+    const consumed = new Set<number>();
+    events.forEach((ev, idx) => {
+      if (ev.kind === "tool_result" && ev.tool_call_id && !resMap.has(ev.tool_call_id)) {
+        resMap.set(ev.tool_call_id, { ev, idx });
+      }
+    });
+    const out: Array<{ ev: IREvent; pairedResult?: IREvent }> = [];
+    events.forEach((ev, idx) => {
+      if (consumed.has(idx)) return;
+      if (ev.kind === "tool_call" && ev.tool_call_id && resMap.has(ev.tool_call_id)) {
+        const pair = resMap.get(ev.tool_call_id)!;
+        consumed.add(pair.idx);
+        out.push({ ev, pairedResult: pair.ev });
+      } else {
+        out.push({ ev });
+      }
+    });
+    return out;
+  }, [events]);
+
+  const renderMediaList = (media: MediaBlock[]) => {
+    if (!media || media.length === 0) return null;
+    return (
+      <div className="ah-media-list">
+        {media.map((m, idx) => {
+          const src = resolveMediaSrc(m);
+          if (src) {
+            return (
+              <img
+                key={idx}
+                className="ah-media-img"
+                src={src}
+                alt={m.filename || "media"}
+                loading="lazy"
+              />
+            );
+          }
+          if (m.extra_fields?.missing_on_disk) {
+            return (
+              <div key={idx} className="ah-media-missing">
+                <ImageOff size={12.5} />
+                <span>
+                  {fmt(t.sessions.timeline.missingMedia, {
+                    name: m.filename || m.local_path || "image",
+                  })}
+                </span>
+              </div>
+            );
+          }
+          return null;
+        })}
+      </div>
+    );
+  };
+
+  return (
+    <div className="ah-canvas-scroll">
+      <div className="ah-timeline">
+        {timelineItems.map(({ ev, pairedResult }) => {
+          if (ev.kind === "compaction") {
+            return (
+              <div key={ev.index} className="ah-compaction-divider">
+                <div className="ah-compaction-head">
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    <Minimize2 size={13.5} />
+                    <span>{t.sessions.timeline.compactionTitle}</span>
+                  </span>
+                  <span className="tabular-nums">{formatShortTime(ev.timestamp)}</span>
+                </div>
+                {ev.text && (
+                  <div style={{ fontSize: "var(--text-xs)", color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
+                    {ev.text}
+                  </div>
+                )}
+              </div>
+            );
+          }
+
+          if (ev.kind === "thinking") {
+            if (!showThinking || !ev.text) return null;
+            return (
+              <details key={ev.index} className="ah-step-fold">
+                <summary className="ah-step-summary">
+                  <ChevronRight size={13} className="ah-step-chevron" />
+                  <Brain size={13} color="var(--accent)" />
+                  <span style={{ fontWeight: 500 }}>{t.sessions.timeline.thinkingTitle}</span>
+                  <Badge tone="neutral" className="tabular-nums">
+                    {fmt(t.sessions.timeline.charCount, { count: ev.text.length })}
+                  </Badge>
+                </summary>
+                <div className="ah-step-body">
+                  <pre className="ah-step-pre">{ev.text}</pre>
+                </div>
+              </details>
+            );
+          }
+
+          if (ev.kind === "tool_call") {
+            if (!showTools) return null;
+            const inputText =
+              typeof ev.tool_input === "object" && ev.tool_input !== null
+                ? JSON.stringify(ev.tool_input, null, 2)
+                : String(ev.tool_input || "");
+            const isErr = ev.is_error || pairedResult?.is_error;
+
+            return (
+              <details key={ev.index} className="ah-step-fold">
+                <summary className="ah-step-summary">
+                  <ChevronRight size={13} className="ah-step-chevron" />
+                  <Terminal size={13} color="var(--text-secondary)" />
+                  <code style={{ fontWeight: 600, color: "var(--text-primary)" }}>{ev.tool_name}</code>
+                  {ev.canonical_tool && <Badge tone="neutral">{ev.canonical_tool}</Badge>}
+                  <span style={{ marginLeft: "auto" }}>
+                    <Badge tone={isErr ? "danger" : "success"}>
+                      {isErr ? t.common.error : t.common.ok}
+                    </Badge>
+                  </span>
+                </summary>
+                <div className="ah-step-body">
+                  <div className="ah-step-section">
+                    <div className="ah-step-section-head">
+                      <span>{t.sessions.timeline.toolInput}</span>
+                    </div>
+                    <pre className="ah-step-pre">{inputText || "{}"}</pre>
+                  </div>
+
+                  {pairedResult && (
+                    <div
+                      className="ah-step-section"
+                      style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}
+                    >
+                      <div className="ah-step-section-head">
+                        <span>{t.sessions.timeline.toolOutput}</span>
+                      </div>
+                      <pre className="ah-step-pre">
+                        {pairedResult.text || t.sessions.timeline.toolEmpty}
+                      </pre>
+                      {renderMediaList(pairedResult.media)}
+                    </div>
+                  )}
+                </div>
+              </details>
+            );
+          }
+
+          if (ev.kind === "tool_result") {
+            if (!showTools) return null;
+            return (
+              <details key={ev.index} className="ah-step-fold">
+                <summary className="ah-step-summary">
+                  <ChevronRight size={13} className="ah-step-chevron" />
+                  <Wrench size={13} />
+                  <span>
+                    {fmt(t.sessions.timeline.toolResultOnly, {
+                      name: ev.tool_name || ev.tool_call_id || "tool",
+                    })}
+                  </span>
+                </summary>
+                <div className="ah-step-body">
+                  <pre className="ah-step-pre">{ev.text || t.sessions.timeline.toolEmpty}</pre>
+                  {renderMediaList(ev.media)}
+                </div>
+              </details>
+            );
+          }
+
+          if (ev.kind === "extension") {
+            return (
+              <details key={ev.index} className="ah-step-fold">
+                <summary className="ah-step-summary">
+                  <ChevronRight size={13} className="ah-step-chevron" />
+                  <Sparkles size={13} color="var(--accent)" />
+                  <Badge tone="accent">{t.sessions.timeline.extensionBadge}</Badge>
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {ev.text?.slice(0, 80)}
+                  </span>
+                </summary>
+                <div className="ah-step-body">
+                  <pre className="ah-step-pre">{JSON.stringify(ev.extra_fields, null, 2)}</pre>
+                </div>
+              </details>
+            );
+          }
+
+          const isUser = ev.role === "user";
+          const isSystem = ev.role === "system";
+          const roleLabel = isUser
+            ? t.sessions.timeline.user
+            : ev.role === "assistant"
+              ? t.sessions.timeline.assistant
+              : t.sessions.timeline.system;
+
+          return (
+            <article
+              key={ev.index}
+              className={`ah-turn-card ${isUser ? "ah-turn-user" : isSystem ? "ah-turn-system" : ""}`}
+            >
+              <div className="ah-turn-head">
+                <span className="ah-role-pill">
+                  <span className="ah-role-icon">
+                    {isUser ? <User size={12} /> : isSystem ? <Settings2 size={12} /> : <Bot size={12} />}
+                  </span>
+                  <span>{roleLabel}</span>
+                </span>
+                <span className="tabular-nums">{formatShortTime(ev.timestamp)}</span>
+              </div>
+
+              {renderMediaList(ev.media)}
+              <MarkdownRenderer content={ev.text || ""} />
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

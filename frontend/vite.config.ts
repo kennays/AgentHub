@@ -24,5 +24,14 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom"],
+          markdown: ["markdown-it", "@vscode/markdown-it-katex", "katex", "dompurify"],
+          icons: ["lucide-react"],
+        },
+      },
+    },
   },
 });

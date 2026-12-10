@@ -167,6 +167,11 @@ export const hubApi = {
       "/api/system/schema-health",
     ),
 
+  reloadToolSpecs: () =>
+    requestJson<Record<string, unknown>>("/api/system/reload-tool-specs", {
+      method: "POST",
+    }),
+
   savePathMappings: (mappings: Array<{ label: string; remote_prefix: string; local_prefix: string }>) =>
     requestJson("/api/system/path-mappings", {
       method: "POST",
