@@ -28,6 +28,7 @@ from app.adapters.common import (
     valid_rfc3339,
 )
 from app.models.ir import EventKind, IRSession, MediaBlock, MigrationRequest, Role, TargetSurface, Vendor
+from app.services.media_store import export_media_to_file
 from app.services.tool_translator import translate_tool_call
 
 STEP_STATUS_DONE = 3
@@ -323,24 +324,7 @@ def build_antigravity_sqlite_bytes(
 
 
 def materialize_media_to_uploads(media: MediaBlock, uploads_dir: Path, stem: str) -> Path | None:
-    ext_map = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
-    ext = ext_map.get(media.media_type, ".png")
-    if media.local_path and Path(media.local_path).is_file():
-        uploads_dir.mkdir(parents=True, exist_ok=True)
-        dst = uploads_dir / (media.filename or f"{stem}{ext}")
-        shutil.copy2(media.local_path, dst)
-        return dst
-    if media.data_url and media.data_url.startswith("data:") and ";base64," in media.data_url:
-        _, _, b64 = media.data_url.partition(";base64,")
-        try:
-            raw = base64.b64decode(b64)
-            uploads_dir.mkdir(parents=True, exist_ok=True)
-            dst = uploads_dir / f"{stem}{ext}"
-            atomic_write_bytes(dst, raw)
-            return dst
-        except Exception:
-            return None
-    return None
+    return export_media_to_file(media, uploads_dir, stem)
 
 
 @dataclass(slots=True)
@@ -363,6 +347,7 @@ class PreparedAntigravityMigration:
     transcript_lines: list[dict[str, Any]]
     thinking_migrated: int
     tools_translated: int
+    media_migrated: int
     external_outputs_relocated: int
     compaction_applied: bool
     warnings: list[str] = field(default_factory=list)
@@ -406,7 +391,11 @@ def prepare_antigravity_migration_payload(
 
     events, compaction_applied = slice_active_compaction_window(list(source_session.events))
 
-    uploads_dir = target_agy_home / "brain" / target_id / ".user_uploaded"
+    uploads_dir = (
+        target_agy_home / "conversations" / f"{target_id}.media"
+        if request.target_surface == TargetSurface.CLI
+        else target_agy_home / "brain" / target_id / ".user_uploaded"
+    )
     sidecar_tool_results_dir = (
         target_agy_home / "conversations" / f"{target_id}.tool-results"
         if request.target_surface == TargetSurface.CLI
@@ -419,6 +408,7 @@ def prepare_antigravity_migration_payload(
     pending_thinking: list[str] = []
     thinking_migrated = 0
     tools_translated = 0
+    media_migrated = 0
     external_outputs_relocated = 0
     warnings: list[str] = []
     gen_call_seq = 0
@@ -499,15 +489,20 @@ def prepare_antigravity_migration_payload(
             for m_idx, mb in enumerate(ev.media):
                 saved = materialize_media_to_uploads(mb, uploads_dir, f"migrated_{len(db_rows)}_{m_idx}")
                 if saved:
-                    saved_media_paths.append(str(saved))
+                    saved_media_paths.append(str(saved.resolve()))
+                    media_migrated += 1
                 else:
                     warnings.append(f"跳过无法落盘的图片附件: {mb.filename or 'image'}")
 
-            user_body = ev.text or ""
+            user_body = "" if (ev.text == "[Image]" and saved_media_paths) else (ev.text or "")
             if user_body.strip():
                 if not first_user_preview:
                     first_user_preview = user_body.strip()
                 user_fts_parts.append(user_body.strip())
+            db_user_body = user_body
+            if saved_media_paths:
+                img_tags = "\n".join(f"[Uploaded Image: {p}]" for p in saved_media_paths)
+                db_user_body = f"{db_user_body}\n{img_tags}".strip() if db_user_body else img_tags
             full_user_step = f"<USER_REQUEST>\n{user_body}\n</USER_REQUEST>"
             if saved_media_paths:
                 bullets = "\n".join(f"- {p}" for p in saved_media_paths)
@@ -518,7 +513,7 @@ def prepare_antigravity_migration_payload(
             idx = append_db_step(
                 STEP_TYPE_USER_INPUT,
                 STEP_STATUS_DONE,
-                make_user_payload(user_body),
+                make_user_payload(db_user_body),
                 step_ts=ev_ts,
             )
             last_user_step_idx = idx
@@ -559,7 +554,20 @@ def prepare_antigravity_migration_payload(
         if ev.kind == EventKind.MESSAGE and ev.role == Role.ASSISTANT:
             combined_thinking = "\n\n".join(pending_thinking) if pending_thinking else None
             pending_thinking.clear()
-            visible_text = ev.text or ""
+            body_parts: list[str] = []
+            if ev.text and not (ev.text == "[Image]" and ev.media):
+                body_parts.append(ev.text)
+            for m_idx, mb in enumerate(ev.media):
+                saved_a = materialize_media_to_uploads(mb, uploads_dir, f"assistant_{len(db_rows)}_{m_idx}")
+                if saved_a is not None:
+                    posix_p = saved_a.resolve().as_posix()
+                    if posix_p not in (ev.text or ""):
+                        body_parts.append(f"![{saved_a.name}]({posix_p})")
+                    media_migrated += 1
+                elif mb.remote_url:
+                    body_parts.append(f"![image]({mb.remote_url})")
+                    media_migrated += 1
+            visible_text = "\n\n".join(p for p in body_parts if p)
             if visible_text.strip():
                 agent_fts_parts.append(visible_text.strip())
             if visible_text or combined_thinking:
@@ -654,6 +662,12 @@ def prepare_antigravity_migration_payload(
             )
             if relocated is not None:
                 external_outputs_relocated += 1
+            for m_idx, mb in enumerate(ev.media):
+                saved_t = materialize_media_to_uploads(mb, uploads_dir, f"tool_{len(db_rows)}_{m_idx}")
+                if saved_t is not None:
+                    tag_line = f"[Tool Image: {saved_t.resolve()}]"
+                    res_txt = f"{res_txt}\n{tag_line}" if res_txt else tag_line
+                    media_migrated += 1
             arg_entries = b""
             if isinstance(tinp, dict):
                 for k, v in list(tinp.items())[:20]:
@@ -741,6 +755,7 @@ def prepare_antigravity_migration_payload(
         transcript_lines=transcript_lines,
         thinking_migrated=thinking_migrated,
         tools_translated=tools_translated,
+        media_migrated=media_migrated,
         external_outputs_relocated=external_outputs_relocated,
         compaction_applied=compaction_applied,
         warnings=warnings,

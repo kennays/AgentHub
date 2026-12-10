@@ -61,8 +61,18 @@ class EntitlementProvider(ABC):
 class SyncDeltaBatch(BaseModel):
     device_id: str
     cursor: str = ""
-    entity_type: str  # "session_ir" | "memory" | "skill" | "mcp" | "preferences"
+    entity_type: str  # "session_ir" | "memory" | "skill" | "mcp" | "preferences" | "media_manifest"
     items: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class MediaAssetManifest(BaseModel):
+    """Metadata descriptor for content-addressed binary media synced via object storage (OSS/S3/R2)."""
+
+    asset_id: str  # SHA-256 hex digest
+    media_type: str
+    ext: str
+    size_bytes: int
+    cloud_object_key: str = ""
 
 
 class CloudSyncTransport(ABC):
@@ -76,6 +86,18 @@ class CloudSyncTransport(ABC):
 
     @abstractmethod
     def pull_deltas(self, entity_type: str, since_cursor: str = "") -> SyncDeltaBatch: ...
+
+    def check_missing_media_assets(self, asset_ids: list[str]) -> list[str]:
+        """Deduplication pre-check against cloud object storage before uploading binary files."""
+        raise PermissionError("云端媒体对象存储同步尚未启用（需登录并开启 Cloud Pro 协同服务）。")
+
+    def upload_media_asset(self, manifest: MediaAssetManifest, raw_bytes: bytes) -> str:
+        """Upload binary image once to cloud object storage (OSS/S3/R2) keyed by SHA-256."""
+        raise PermissionError("云端媒体对象存储同步尚未启用（需登录并开启 Cloud Pro 协同服务）。")
+
+    def download_media_asset(self, asset_id: str) -> bytes:
+        """On-demand lazy pull of a SHA-256 media asset into local `data/media/` cache."""
+        raise PermissionError("云端媒体对象存储同步尚未启用（需登录并开启 Cloud Pro 协同服务）。")
 
 
 class RemoteCommandEnvelope(BaseModel):

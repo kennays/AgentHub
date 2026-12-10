@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 
 from app.models.ir import EventKind, IRSession, Role
+from app.services.media_store import resolve_media_bytes
 
 
 def render_session_markdown(session: IRSession, *, include_thinking: bool = True, include_tools: bool = True) -> str:
@@ -69,12 +70,14 @@ def render_session_markdown(session: IRSession, *, include_thinking: bool = True
             header = "👤 User" if ev.role == Role.USER else ("🤖 Assistant" if ev.role == Role.ASSISTANT else "⚙️ System")
             lines.extend([f"## {header}{ts_label}", ""])
             for idx, mb in enumerate(ev.media):
-                if mb.data_url:
-                    lines.append(f"![attachment-{idx}]({mb.data_url})")
-                elif mb.remote_url:
+                if mb.remote_url:
                     lines.append(f"![attachment-{idx}]({mb.remote_url})")
+                elif mb.asset_id:
+                    lines.append(f"- 📎 图片资产 (`{mb.media_type}`): `{mb.filename or mb.asset_id[:16]}` (`sha256:{mb.asset_id[:16]}`)")
                 elif mb.local_path:
                     lines.append(f"- 📎 附件: `{mb.local_path}`")
+                elif mb.data_url:
+                    lines.append(f"![attachment-{idx}]({mb.data_url})")
                 lines.append("")
             if ev.text:
                 lines.extend([ev.text, ""])
@@ -126,7 +129,7 @@ def render_session_markdown(session: IRSession, *, include_thinking: bool = True
     return "\n".join(lines)
 
 
-def build_session_zip_bundle(session: IRSession) -> bytes:
+def build_session_zip_bundle(session: IRSession, *, media_root: Path | None = None) -> bytes:
     """Export Markdown + normalized IR JSON + extracted binary attachments/artifacts in one ZIP."""
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -137,16 +140,10 @@ def build_session_zip_bundle(session: IRSession) -> bytes:
         for ev in session.events:
             for mb in ev.media:
                 media_seq += 1
-                if mb.local_path and Path(mb.local_path).is_file():
-                    p = Path(mb.local_path)
-                    zf.writestr(f"attachments/{media_seq:03d}_{p.name}", p.read_bytes())
-                elif mb.data_url and ";base64," in mb.data_url:
-                    header, _, b64 = mb.data_url.partition(";base64,")
-                    ext = ".png" if "png" in header else (".jpg" if "jpeg" in header else ".bin")
-                    try:
-                        zf.writestr(f"attachments/{media_seq:03d}_inline{ext}", base64.b64decode(b64))
-                    except Exception:
-                        pass
+                resolved = resolve_media_bytes(mb, media_root=media_root)
+                if resolved is not None:
+                    raw, _, fname = resolved
+                    zf.writestr(f"attachments/{media_seq:03d}_{Path(fname).name}", raw)
 
         for art_str in session.artifacts:
             ap = Path(art_str)

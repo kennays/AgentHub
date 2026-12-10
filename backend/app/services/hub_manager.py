@@ -169,6 +169,7 @@ class HubManager:
                 "gemini_home": str(self.platform.gemini_home()),
             },
             "path_mappings": self.db.list_path_mappings(),
+            "media_store": self.db.media_store.get_stats(),
             "recent_commands": self.command_bus.recent_audit_log()[:20],
             "logging": LOG_MANAGER.get_stats(),
         }
@@ -330,6 +331,7 @@ class HubManager:
                 "events_migrated": result.events_migrated,
                 "thinking_blocks_migrated": result.thinking_blocks_migrated,
                 "tool_calls_translated": result.tool_calls_translated,
+                "media_migrated": result.media_migrated,
                 "external_outputs_relocated": result.external_outputs_relocated,
                 "compaction_applied": result.compaction_applied,
                 "warnings": result.warnings,

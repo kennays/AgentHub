@@ -15,6 +15,7 @@ from typing import Any
 from app.adapters.common import (
     encode_jsonl,
     epoch_to_iso,
+    extract_markdown_local_media,
     extract_persisted_output_path,
     extract_text,
     iter_jsonl_safe,
@@ -42,6 +43,7 @@ from app.models.ir import (
     TokenUsage,
     Vendor,
 )
+from app.services.media_store import export_media_to_file
 from app.services.tool_translator import canonicalize_tool_name, translate_tool_call
 
 PINNED_CLAUDE_CLI_VERSION = "2.1.308"
@@ -313,6 +315,7 @@ def parse_claude_jsonl_session(
             if content.strip():
                 if role == Role.USER and not first_user_text:
                     first_user_text = content.strip()
+                md_media = extract_markdown_local_media(content) if role == Role.ASSISTANT else []
                 events.append(
                     IREvent(
                         index=len(events),
@@ -320,6 +323,7 @@ def parse_claude_jsonl_session(
                         role=role,
                         timestamp=ts,
                         text=content,
+                        media=md_media,
                         provenance={"record_index": rec_idx, "uuid": val.get("uuid")},
                     )
                 )
@@ -327,6 +331,37 @@ def parse_claude_jsonl_session(
 
         if not isinstance(content, list):
             continue
+
+        pending_msg_media: list[MediaBlock] = []
+        pending_msg_texts: list[str] = []
+        pending_msg_prov: dict[str, Any] = {"record_index": rec_idx, "uuid": val.get("uuid")}
+
+        def flush_msg_parts() -> None:
+            nonlocal first_user_text
+            if not pending_msg_texts and not pending_msg_media:
+                return
+            joined_txt = "\n".join(pending_msg_texts).strip()
+            if role == Role.USER and joined_txt and not first_user_text:
+                first_user_text = joined_txt
+            all_media = list(pending_msg_media)
+            if role == Role.ASSISTANT and joined_txt:
+                existing_paths = {m.local_path for m in all_media if m.local_path}
+                for mm in extract_markdown_local_media(joined_txt):
+                    if mm.local_path not in existing_paths:
+                        all_media.append(mm)
+            events.append(
+                IREvent(
+                    index=len(events),
+                    kind=EventKind.MESSAGE,
+                    role=role,
+                    timestamp=ts,
+                    text=joined_txt or "[Image]",
+                    media=all_media,
+                    provenance=dict(pending_msg_prov),
+                )
+            )
+            pending_msg_texts.clear()
+            pending_msg_media.clear()
 
         for blk_idx, blk in enumerate(content):
             if not isinstance(blk, dict):
@@ -337,19 +372,17 @@ def parse_claude_jsonl_session(
             if btype == "text":
                 txt = blk.get("text")
                 if isinstance(txt, str) and txt.strip():
-                    if role == Role.USER and not first_user_text:
-                        first_user_text = txt.strip()
-                    events.append(
-                        IREvent(
-                            index=len(events),
-                            kind=EventKind.MESSAGE,
-                            role=role,
-                            timestamp=ts,
-                            text=txt,
-                            provenance=prov,
-                        )
-                    )
+                    if not pending_msg_texts and not pending_msg_media:
+                        pending_msg_prov = prov
+                    pending_msg_texts.append(txt)
+            elif btype == "image":
+                mb = media_from_claude_source(blk.get("source"))
+                if mb:
+                    if not pending_msg_texts and not pending_msg_media:
+                        pending_msg_prov = prov
+                    pending_msg_media.append(mb)
             elif btype in ("thinking", "redacted_thinking"):
+                flush_msg_parts()
                 think_txt = blk.get("thinking") if isinstance(blk.get("thinking"), str) else ""
                 if not think_txt and btype == "redacted_thinking":
                     think_txt = "[Redacted Thinking Block]"
@@ -365,6 +398,7 @@ def parse_claude_jsonl_session(
                         )
                     )
             elif btype == "tool_use":
+                flush_msg_parts()
                 tname = blk.get("name") if isinstance(blk.get("name"), str) else "unknown_tool"
                 extra_blk = capture_unknown_fields(
                     blk,
@@ -388,6 +422,7 @@ def parse_claude_jsonl_session(
                     )
                 )
             elif btype == "tool_result":
+                flush_msg_parts()
                 raw_res = blk.get("content")
                 res_text = extract_text(raw_res)
                 res_media: list[MediaBlock] = []
@@ -413,21 +448,8 @@ def parse_claude_jsonl_session(
                         extra_fields=res_extra,
                     )
                 )
-            elif btype == "image":
-                mb = media_from_claude_source(blk.get("source"))
-                if mb:
-                    events.append(
-                        IREvent(
-                            index=len(events),
-                            kind=EventKind.MESSAGE,
-                            role=role,
-                            timestamp=ts,
-                            text="[Image]",
-                            media=[mb],
-                            provenance=prov,
-                        )
-                    )
             else:
+                flush_msg_parts()
                 btype_str = str(btype or "unknown_block")
                 DRIFT_REGISTRY.record(
                     vendor="claude",
@@ -448,6 +470,7 @@ def parse_claude_jsonl_session(
                         extra_fields={"raw_block": blk},
                     )
                 )
+        flush_msg_parts()
 
     if not updated_at:
         updated_at = epoch_to_iso(path.stat().st_mtime)
@@ -497,6 +520,7 @@ class PreparedClaudeMigration:
     jsonl_bytes: bytes
     thinking_migrated: int
     tools_translated: int
+    media_migrated: int
     external_outputs_relocated: int
     compaction_applied: bool
     warnings: list[str] = field(default_factory=list)
@@ -522,10 +546,11 @@ def prepare_claude_migration_payload(
 
     events, compaction_applied = slice_active_compaction_window(list(source_session.events))
     sidecar_tool_results_dir: Path | None = None
+    sidecar_media_dir: Path | None = None
     if target_home is not None:
-        sidecar_tool_results_dir = (
-            target_home / "projects" / encode_claude_project_dir(target_cwd) / target_id / "tool-results"
-        )
+        companion_root = target_home / "projects" / encode_claude_project_dir(target_cwd) / target_id
+        sidecar_tool_results_dir = companion_root / "tool-results"
+        sidecar_media_dir = companion_root / "media"
 
     emitted: list[dict[str, Any]] = []
     warnings: list[str] = []
@@ -537,6 +562,7 @@ def prepare_claude_migration_payload(
     seen_call_ids: set[str] = set()
     thinking_migrated = 0
     tools_translated = 0
+    media_migrated = 0
     external_outputs_relocated = 0
 
     def common_envelope(rec_uuid: str, ts: str) -> dict[str, Any]:
@@ -661,14 +687,37 @@ def prepare_claude_migration_payload(
                 flush()
             pending_role = ev.role
             pending_ts = pending_ts or ev_ts
-            for mb in ev.media:
-                src = media_to_claude_source(mb)
-                if src:
-                    pending_blocks.append({"type": "image", "source": src})
-                else:
-                    warnings.append(f"跳过无法内联的图片附件: {mb.filename or mb.local_path or 'unknown'}")
-            if ev.text and not (ev.text == "[Image]" and ev.media):
-                pending_blocks.append({"type": "text", "text": ev.text})
+            if ev.role == Role.USER:
+                for mb in ev.media:
+                    src = media_to_claude_source(mb)
+                    if src:
+                        pending_blocks.append({"type": "image", "source": src})
+                        media_migrated += 1
+                    else:
+                        warnings.append(f"跳过无法编码的用户图片附件: {mb.filename or mb.local_path or 'unknown'}")
+                if ev.text and not (ev.text == "[Image]" and ev.media):
+                    pending_blocks.append({"type": "text", "text": ev.text})
+            else:
+                # Anthropic API forbids `type: "image"` inside `assistant` role blocks;
+                # materialize assistant images to companion `<session-id>/media/` and link via Markdown.
+                body_parts: list[str] = []
+                if ev.text and not (ev.text == "[Image]" and ev.media):
+                    body_parts.append(ev.text)
+                if ev.media:
+                    eff_media_dir = sidecar_media_dir or (target_cwd / ".claude-media")
+                    for mi, mb in enumerate(ev.media):
+                        saved = export_media_to_file(mb, eff_media_dir, f"assistant_img_{len(emitted)}_{mi}")
+                        if saved is not None:
+                            md_ref = f"![{saved.name}]({saved.resolve().as_posix()})"
+                            if saved.resolve().as_posix() not in (ev.text or ""):
+                                body_parts.append(md_ref)
+                            media_migrated += 1
+                        elif mb.remote_url:
+                            body_parts.append(f"![image]({mb.remote_url})")
+                            media_migrated += 1
+                joined_assistant = "\n\n".join(p for p in body_parts if p)
+                if joined_assistant:
+                    pending_blocks.append({"type": "text", "text": joined_assistant})
             continue
 
         if ev.kind == EventKind.TOOL_CALL:
@@ -730,6 +779,7 @@ def prepare_claude_migration_payload(
                 src = media_to_claude_source(mb)
                 if src:
                     res_blocks.append({"type": "image", "source": src})
+                    media_migrated += 1
             content_val: str | list[dict[str, Any]]
             if len(res_blocks) == 1 and res_blocks[0]["type"] == "text":
                 content_val = res_blocks[0]["text"]
@@ -757,6 +807,7 @@ def prepare_claude_migration_payload(
         jsonl_bytes=encode_jsonl(emitted),
         thinking_migrated=thinking_migrated,
         tools_translated=tools_translated,
+        media_migrated=media_migrated,
         external_outputs_relocated=external_outputs_relocated,
         compaction_applied=compaction_applied,
         warnings=warnings,

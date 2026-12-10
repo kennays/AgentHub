@@ -10,13 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from app.models.ir import EventKind, IRSession, IRSessionSummary, Vendor
+from app.services.media_store import MediaAssetStore
 
 
 class HubDatabase:
-    def __init__(self, db_path: Path, *, device_id: str = "local") -> None:
+    def __init__(self, db_path: Path, *, device_id: str = "local", media_dir: Path | None = None) -> None:
         self.db_path = db_path
         self.device_id = device_id
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.media_store = MediaAssetStore(media_dir or (self.db_path.parent / "media"))
         self._lock = threading.Lock()
         self._init_schema()
 
@@ -96,6 +98,21 @@ class HubDatabase:
                     remote_prefix TEXT NOT NULL,
                     local_prefix TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS media_assets (
+                    asset_id TEXT PRIMARY KEY,
+                    media_type TEXT NOT NULL,
+                    ext TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    original_filename TEXT NOT NULL DEFAULT '',
+                    local_rel_path TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    device_id TEXT NOT NULL DEFAULT '',
+                    cloud_object_key TEXT NOT NULL DEFAULT '',
+                    sync_status TEXT NOT NULL DEFAULT 'local_only',
+                    synced_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_media_sync_status ON media_assets(sync_status);
                 """
             )
             # Forward-migrate older local SQLite tables if created before cloud columns existed
@@ -115,7 +132,75 @@ class HubDatabase:
             if "device_id" not in mig_cols:
                 conn.execute("ALTER TABLE migration_history ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
 
+    def upsert_media_asset(self, meta: dict[str, Any]) -> None:
+        with self._lock, self._connect() as conn:
+            self._upsert_media_asset_Unlocked(conn, meta)
+
+    def _upsert_media_asset_Unlocked(self, conn: sqlite3.Connection, meta: dict[str, Any]) -> None:
+        conn.execute(
+            """
+            INSERT INTO media_assets(
+                asset_id, media_type, ext, size_bytes, original_filename,
+                local_rel_path, created_at, device_id, cloud_object_key, sync_status
+            ) VALUES (?,?,?,?,?,?,?,?, '', 'local_only')
+            ON CONFLICT(asset_id) DO UPDATE SET
+                media_type=excluded.media_type,
+                size_bytes=excluded.size_bytes,
+                local_rel_path=excluded.local_rel_path
+            """,
+            (
+                meta["asset_id"],
+                meta["media_type"],
+                meta["ext"],
+                meta["size_bytes"],
+                meta.get("original_filename", ""),
+                meta["local_rel_path"],
+                meta["created_at"],
+                self.device_id,
+            ),
+        )
+
+    def get_media_asset(self, asset_id: str) -> tuple[Path, str] | None:
+        """Resolve `(absolute_file_path, media_type)` for a content-addressed `asset_id`."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT local_rel_path, media_type FROM media_assets WHERE asset_id = ?",
+                (asset_id,),
+            ).fetchone()
+            if row:
+                candidate = self.media_store.media_root / row["local_rel_path"]
+                if candidate.is_file():
+                    return candidate, str(row["media_type"])
+        found = self.media_store.find_asset_file(asset_id)
+        if found is not None:
+            from app.services.media_store import mime_for_path
+
+            return found, mime_for_path(found)
+        return None
+
+    def list_unsynced_media_assets(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Query local media assets pending upload to cloud object storage."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM media_assets WHERE sync_status != 'synced' ORDER BY created_at ASC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def vacuum(self) -> None:
+        """Compact SQLite file pages (reclaims space from legacy inline-base64 rows)."""
+        with self._lock:
+            conn = sqlite3.connect(str(self.db_path), timeout=30.0)
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                conn.execute("VACUUM")
+            finally:
+                conn.close()
+
     def upsert_session(self, session: IRSession) -> None:
+        pending_assets: list[dict[str, Any]] = []
+        self.media_store.ingest_session(session, on_registered=pending_assets.append)
+
         key = f"{session.vendor.value}:{session.id}"
         session.device_id = session.device_id or self.device_id
         full_json = session.model_dump_json()
@@ -136,6 +221,8 @@ class HubDatabase:
         )
 
         with self._lock, self._connect() as conn:
+            for asset_meta in pending_assets:
+                self._upsert_media_asset_Unlocked(conn, asset_meta)
             prev = conn.execute("SELECT content_hash, sync_revision FROM sessions WHERE key = ?", (key,)).fetchone()
             rev = int(prev["sync_revision"]) if (prev and prev["content_hash"] == chash) else (int(prev["sync_revision"]) + 1 if prev else 1)
             session.sync_revision = rev

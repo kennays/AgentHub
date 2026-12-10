@@ -156,6 +156,7 @@ class CodexAdapter(ComposedAgentAdapter):
             events_migrated=len(prepared.records),
             thinking_blocks_migrated=prepared.thinking_migrated,
             tool_calls_translated=prepared.tools_translated,
+            media_migrated=prepared.media_migrated,
             external_outputs_relocated=prepared.external_outputs_relocated,
             compaction_applied=prepared.compaction_applied,
             warnings=prepared.warnings,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import tempfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -122,16 +124,33 @@ def create_api_router(hub: HubManager) -> APIRouter:
             raise HTTPException(status_code=404, detail="Session not found")
         return sess.model_dump()
 
+    @router.get("/media/{asset_id}")
+    def serve_media_asset(asset_id: str) -> FileResponse:
+        """Serve content-addressed deduplicated binary image from `data/media/<ab>/<sha256>.<ext>`."""
+        resolved = hub.db.get_media_asset(asset_id)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="Media asset not found")
+        fpath, mtype = resolved
+        return FileResponse(
+            fpath,
+            media_type=mtype,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
     @router.get("/local-media")
     def serve_local_media(path: str) -> FileResponse:
-        """Safely serve local attachment images inside agent data directories."""
+        """Safely serve local attachment images inside agent data directories or CAS store."""
         p = Path(path).expanduser().resolve()
         home = Path.home().resolve()
         allowed_roots = [
+            hub.db.media_store.media_root.resolve(),
             home / ".gemini",
             home / ".codex",
             home / ".claude",
+            Path(tempfile.gettempdir()).resolve(),
         ]
+        if os.name == "nt" and Path("C:/Temp").exists():
+            allowed_roots.append(Path("C:/Temp").resolve())
         if not p.is_file() or not any(str(p).lower().startswith(str(r).lower()) for r in allowed_roots):
             raise HTTPException(status_code=403, detail="Access denied outside agent directories")
         return FileResponse(p)
@@ -164,7 +183,7 @@ def create_api_router(hub: HubManager) -> APIRouter:
                 media_type="application/json; charset=utf-8",
                 headers={"Content-Disposition": f'attachment; filename="{quote(safe_stem)}.ir.json"'},
             )
-        zbytes = build_session_zip_bundle(sess)
+        zbytes = build_session_zip_bundle(sess, media_root=hub.db.media_store.media_root)
         return Response(
             zbytes,
             media_type="application/zip",

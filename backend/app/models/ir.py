@@ -49,7 +49,9 @@ class FlexibleIRModel(BaseModel):
 
 
 class MediaBlock(FlexibleIRModel):
+    asset_id: str | None = None
     media_type: str = "image/png"
+    size_bytes: int = 0
     data_url: str | None = None
     remote_url: str | None = None
     local_path: str | None = None
@@ -217,6 +219,7 @@ class MigrationResult(FlexibleIRModel):
     events_migrated: int
     thinking_blocks_migrated: int
     tool_calls_translated: int
+    media_migrated: int = 0
     external_outputs_relocated: int = 0
     compaction_applied: bool
     warnings: list[str] = Field(default_factory=list)

@@ -79,6 +79,9 @@ export const hubApi = {
   exportUrl: (vendor: Vendor, sessionId: string, fmt: "md" | "json" | "zip") =>
     `${API_BASE}/api/sessions/${vendor}/${encodeURIComponent(sessionId)}/export?fmt=${fmt}`,
 
+  mediaAssetUrl: (assetId: string) =>
+    `${API_BASE}/api/media/${encodeURIComponent(assetId)}`,
+
   localMediaUrl: (localPath: string) =>
     `${API_BASE}/api/local-media?path=${encodeURIComponent(localPath)}`,
 

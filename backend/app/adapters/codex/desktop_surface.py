@@ -17,7 +17,9 @@ from app.adapters.base import BaseSessionSurface, SurfaceKind
 from app.adapters.codex.core import PINNED_CODEX_VERSION, PreparedCodexMigration
 from app.adapters.common import (
     epoch_to_iso,
+    extract_markdown_local_media,
     extract_persisted_output_path,
+    extract_tagged_media_from_text,
     extract_text,
     media_from_data_or_url,
     media_from_local_file,
@@ -182,12 +184,14 @@ class CodexDesktopSurface(BaseSessionSurface):
                 elif itype == "agentMessage":
                     txt = obj.get("text") if isinstance(obj.get("text"), str) else extract_text(obj.get("content"))
                     if txt and txt.strip():
+                        md_media = extract_markdown_local_media(txt)
                         events.append(
                             IREvent(
                                 kind=EventKind.MESSAGE,
                                 role=Role.ASSISTANT,
                                 timestamp=ts,
                                 text=txt,
+                                media=md_media,
                                 provenance=prov,
                             )
                         )
@@ -232,6 +236,7 @@ class CodexDesktopSurface(BaseSessionSurface):
                         )
                     )
                     out_txt = str(obj.get("aggregatedOutput") or "")
+                    out_txt, cmd_media = extract_tagged_media_from_text(out_txt)
                     exit_code = obj.get("exitCode")
                     ext_out = extract_persisted_output_path(out_txt)
                     events.append(
@@ -244,6 +249,7 @@ class CodexDesktopSurface(BaseSessionSurface):
                             tool_call_id=cid,
                             text=out_txt,
                             is_error=isinstance(exit_code, int) and exit_code != 0,
+                            media=cmd_media,
                             provenance=prov,
                             extra_fields={"external_output_path": ext_out} if ext_out else {},
                         )
@@ -294,11 +300,27 @@ class CodexDesktopSurface(BaseSessionSurface):
                     )
                     err = obj.get("error")
                     res = obj.get("result")
-                    res_str = (
-                        json.dumps(err or res, ensure_ascii=False)
-                        if isinstance(err or res, (dict, list))
-                        else str(err or res or "")
-                    )
+                    mcp_media: list[MediaBlock] = []
+                    if isinstance(res, dict) and isinstance(res.get("content"), list):
+                        mcp_texts: list[str] = []
+                        for cblk in res["content"]:
+                            if isinstance(cblk, dict):
+                                if cblk.get("type") == "text" and isinstance(cblk.get("text"), str):
+                                    mcp_texts.append(cblk["text"])
+                                elif cblk.get("type") == "image" and isinstance(cblk.get("data"), str):
+                                    mtype = str(cblk.get("mimeType") or cblk.get("media_type") or "image/png")
+                                    mcp_media.append(
+                                        MediaBlock(media_type=mtype, data_url=f"data:{mtype};base64,{cblk['data']}")
+                                    )
+                        res_str = "\n".join(mcp_texts) if mcp_texts else json.dumps(res, ensure_ascii=False)
+                    else:
+                        res_str = (
+                            json.dumps(err or res, ensure_ascii=False)
+                            if isinstance(err or res, (dict, list))
+                            else str(err or res or "")
+                        )
+                    res_str, tagged_mcp_media = extract_tagged_media_from_text(res_str)
+                    mcp_media.extend(tagged_mcp_media)
                     events.append(
                         IREvent(
                             kind=EventKind.TOOL_RESULT,
@@ -308,7 +330,8 @@ class CodexDesktopSurface(BaseSessionSurface):
                             canonical_tool="MCP",
                             tool_call_id=cid,
                             text=res_str,
-                            is_error=bool(err),
+                            is_error=bool(err) or obj.get("status") == "failed",
+                            media=mcp_media,
                             provenance=prov,
                         )
                     )
@@ -341,17 +364,51 @@ class CodexDesktopSurface(BaseSessionSurface):
                 elif itype == "imageView":
                     img_p = obj.get("path")
                     if isinstance(img_p, str) and img_p:
-                        mb = media_from_local_file(Path(img_p))
-                        events.append(
-                            IREvent(
-                                kind=EventKind.MESSAGE,
-                                role=Role.USER,
-                                timestamp=ts,
-                                text=f"[Viewed Image: {Path(img_p).name}]",
-                                media=[mb],
-                                provenance=prov,
+                        norm_iv = str(Path(img_p).resolve()).lower() if Path(img_p).exists() else img_p.lower()
+                        prev_has_same = bool(
+                            events
+                            and any(
+                                (
+                                    str(Path(m.local_path).resolve()).lower()
+                                    if m.local_path and Path(m.local_path).exists()
+                                    else (m.local_path or "").lower()
+                                )
+                                == norm_iv
+                                for m in events[-1].media
                             )
                         )
+                        if not prev_has_same:
+                            mb = media_from_local_file(Path(img_p))
+                            events.append(
+                                IREvent(
+                                    kind=EventKind.MESSAGE,
+                                    role=Role.USER,
+                                    timestamp=ts,
+                                    text=f"[Viewed Image: {Path(img_p).name}]",
+                                    media=[mb],
+                                    provenance=prov,
+                                )
+                            )
+                elif itype == "imageGeneration":
+                    gen_media: list[MediaBlock] = []
+                    for k in ("path", "result", "image_url", "url"):
+                        v = obj.get(k)
+                        if isinstance(v, str) and v:
+                            mb = media_from_data_or_url(v)
+                            if mb:
+                                gen_media.append(mb)
+                                break
+                    prompt_txt = str(obj.get("revisedPrompt") or obj.get("prompt") or "[Generated Image]")
+                    events.append(
+                        IREvent(
+                            kind=EventKind.MESSAGE,
+                            role=Role.ASSISTANT,
+                            timestamp=ts,
+                            text=f"[Generated Image] {prompt_txt}",
+                            media=gen_media,
+                            provenance=prov,
+                        )
+                    )
                 elif itype == "contextCompaction":
                     events.append(
                         IREvent(

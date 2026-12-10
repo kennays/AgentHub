@@ -18,7 +18,9 @@ from pathlib import Path
 from typing import Any
 
 from app.adapters.common import (
-     extract_persisted_output_path,
+    extract_markdown_local_media,
+    extract_persisted_output_path,
+    extract_tagged_media_from_text,
     extract_text,
     generate_uuid7,
     iter_jsonl_safe,
@@ -42,6 +44,7 @@ from app.models.ir import (
     TokenUsage,
     Vendor,
 )
+from app.services.media_store import export_media_to_file
 from app.services.tool_translator import (
     build_codex_file_changes,
     canonicalize_tool_name,
@@ -54,6 +57,7 @@ ROLLOUT_UUID_RE = re.compile(
 )
 _KNOWN_NON_CONTENT_RESPONSE_ITEMS = {
     "additional_tools",
+    "configuration_update",
     "token_count",
     "ghost_snapshot",
 }
@@ -98,11 +102,19 @@ class PreparedCodexMigration:
     final_agent_item_id: str | None
     thinking_migrated: int
     tools_translated: int
+    media_migrated: int
     external_outputs_relocated: int
     compaction_applied: bool
     warnings: list[str] = field(default_factory=list)
 
 
+def _materialize_codex_media_file(media: MediaBlock, media_dir: Path | None, stem: str) -> Path | None:
+    """Resolve or materialize a local image file on disk for Codex Desktop's `localImage` / `local_image` items."""
+    if media_dir is not None:
+        return export_media_to_file(media, media_dir, stem)
+    if media.local_path and Path(media.local_path).is_file():
+        return Path(media.local_path)
+    return None
 def _extract_replacement_history_summary(rep_hist: Any) -> str:
     """Extract summary text from Codex `compacted.replacement_history` when `message` is empty."""
     if not isinstance(rep_hist, list):
@@ -193,10 +205,15 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                     mlist: list[MediaBlock] = []
                     for blk in item.get("content") or []:
                         if isinstance(blk, dict):
-                            if blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                            bt = blk.get("type")
+                            if bt == "text" and isinstance(blk.get("text"), str):
                                 tparts.append(blk["text"])
-                            elif blk.get("type") == "image":
-                                mb = media_from_data_or_url(blk.get("image_url"))
+                            elif bt in ("local_image", "localImage") and isinstance(blk.get("path"), str):
+                                mb = media_from_data_or_url(blk["path"])
+                                if mb:
+                                    mlist.append(mb)
+                            elif bt == "image":
+                                mb = media_from_data_or_url(blk.get("url") or blk.get("image_url"))
                                 if mb:
                                     mlist.append(mb)
                     txt = "\n".join(p for p in tparts if p).strip()
@@ -214,12 +231,14 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                 elif itype == "AgentMessage":
                     txt = extract_text(item.get("content"))
                     if txt.strip():
+                        md_media = extract_markdown_local_media(txt)
                         events.append(
                             IREvent(
                                 kind=EventKind.MESSAGE,
                                 role=Role.ASSISTANT,
                                 timestamp=ts,
                                 text=txt,
+                                media=md_media,
                                 provenance=prov,
                             )
                         )
@@ -262,6 +281,9 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                     continue
                 if history_mode == "paginated":
                     continue
+                if role == Role.ASSISTANT and txt:
+                    for mm in extract_markdown_local_media(txt):
+                        mlist.append(mm)
                 if txt or mlist:
                     events.append(
                         IREvent(
@@ -337,6 +359,9 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                             mb = media_from_data_or_url(b.get("image_url") or b.get("url"))
                             if mb:
                                 res_media.append(mb)
+                res_text, tagged_media = extract_tagged_media_from_text(res_text)
+                if tagged_media and not res_media:
+                    res_media.extend(tagged_media)
                 ext_out = extract_persisted_output_path(res_text)
                 res_extra = {"external_output_path": ext_out} if ext_out else {}
                 events.append(
@@ -596,7 +621,7 @@ def _project_codex_desktop_tool_item(
                 "status": status_str,
             }
 
-    # 2. MCP tool call -> native `mcpToolCall` card
+    # 2. MCP tool call -> native `mcpToolCall` card (note: Codex Rust expects `error` as null or structured object, never raw str)
     if canonical_kind == "MCP" or tname.startswith("mcp__") or tname.startswith("mcp_"):
         parts = tname.split("__")
         if len(parts) >= 3 and parts[0] == "mcp":
@@ -607,6 +632,7 @@ def _project_codex_desktop_tool_item(
             "type": "mcpToolCall",
             "id": cid,
             "server": srv,
+            "environmentId": "local",
             "tool": tl,
             "status": status_str,
             "arguments": tinp,
@@ -614,19 +640,36 @@ def _project_codex_desktop_tool_item(
             "mcpAppUi": None,
             "pluginId": None,
             "readOnlyHint": None,
-            "result": None if is_error else {"content": [{"type": "text", "text": out_str}]},
-            "error": out_str if is_error else None,
+            "result": {"content": [{"type": "text", "text": out_str}], "structuredContent": None},
+            "error": None,
+            "durationMs": 0,
         }
 
-    # 3. Web search -> native `webSearch` card
+    # 3. Web search -> native `webSearch` card (includes required `action` struct for Rust serde)
     if canonical_kind == "WebSearch" or tname == "web_search":
         q_str = str(tinp.get("query") or "")
+        is_url_open = q_str.startswith(("http://", "https://"))
+        action_obj: dict[str, Any] = (
+            {"type": "openPage", "url": q_str}
+            if is_url_open
+            else {"type": "search", "query": q_str, "queries": None}
+        )
         return "webSearch", {
             "type": "webSearch",
             "id": cid,
             "query": q_str,
+            "action": action_obj,
             "results": (
-                [{"type": "text_result", "ref_id": cid[:12], "snippet": out_str[:3000], "title": q_str or "Search"}]
+                [
+                    {
+                        "type": "text_result",
+                        "domain": "web",
+                        "ref_id": cid[:12],
+                        "snippet": out_str[:3000],
+                        "title": q_str or "Search",
+                        "url": q_str if is_url_open else "https://search.local",
+                    }
+                ]
                 if out_str
                 else []
             ),
@@ -691,16 +734,18 @@ def prepare_codex_migration_payload(
     events, compaction_applied = slice_active_compaction_window(list(source_session.events))
 
     sidecar_tool_results_dir: Path | None = None
+    sidecar_media_dir: Path | None = None
     if target_home is not None:
-        sidecar_tool_results_dir = (
+        session_sidecar_root = (
             target_home
             / "sessions"
             / rollout_dt.strftime("%Y")
             / rollout_dt.strftime("%m")
             / rollout_dt.strftime("%d")
             / resolved_id
-            / "tool-results"
         )
+        sidecar_tool_results_dir = session_sidecar_root / "tool-results"
+        sidecar_media_dir = session_sidecar_root / "media"
 
     is_cli_only = request.target_surface == TargetSurface.CLI
     session_meta_payload: dict[str, Any] = {
@@ -801,6 +846,7 @@ def prepare_codex_migration_payload(
     pending_call_info: dict[str, tuple[str, str, dict[str, Any], str | None, dict[str, Any] | str | None]] = {}
     thinking_migrated = 0
     tools_translated = 0
+    media_migrated = 0
     external_outputs_relocated = 0
 
     projected_items: list[tuple[str, str, int, int, str, dict[str, Any]]] = []
@@ -919,34 +965,62 @@ def prepare_codex_migration_payload(
                 # Start a fresh turn whenever a new User message arrives after assistant/tool activity
                 cur_turn = ensure_open_turn(ev_ts, force_new=(active_turn is not None and turn_has_response))
                 u_id = generate_uuid7(item_ms)
-                u_content_paginated: list[dict[str, Any]] = []
+                u_content_rollout_event: list[dict[str, Any]] = []
+                u_content_sqlite_item: list[dict[str, Any]] = []
                 u_content_wire: list[dict[str, Any]] = []
-                for mb in ev.media:
+                for m_idx, mb in enumerate(ev.media):
                     u = media_to_codex_url(mb)
-                    if u:
-                        u_content_paginated.append({"type": "image", "image_url": u})
+                    local_img = _materialize_codex_media_file(mb, sidecar_media_dir, f"img_{item_seq}_{m_idx}")
+                    if local_img is not None:
+                        p_str = str(local_img.resolve())
+                        u_content_rollout_event.append({"type": "local_image", "path": p_str})
+                        u_content_sqlite_item.append({"type": "localImage", "detail": None, "path": p_str})
+                        if u:
+                            u_content_wire.append({"type": "input_image", "image_url": u})
+                        media_migrated += 1
+                    elif mb.remote_url and mb.remote_url.startswith(("http://", "https://")):
+                        u_content_rollout_event.append({"type": "image", "url": mb.remote_url})
+                        u_content_sqlite_item.append({"type": "image", "url": mb.remote_url})
+                        u_content_wire.append({"type": "input_image", "image_url": mb.remote_url})
+                        media_migrated += 1
+                    elif u:
+                        # Fallback if target_home wasn't passed: `ImageReference` uses `url`, NEVER `image_url`!
+                        u_content_rollout_event.append({"type": "image", "url": u})
+                        u_content_sqlite_item.append({"type": "image", "url": u})
                         u_content_wire.append({"type": "input_image", "image_url": u})
+                        media_migrated += 1
                     else:
                         warnings.append(f"跳过无法编码的附件: {mb.filename or mb.local_path or 'unknown'}")
-                if ev.text and not (ev.text == "[Image]" and u_content_paginated):
+                if ev.text and not (ev.text == "[Image]" and u_content_sqlite_item):
                     if not first_user_text:
                         first_user_text = ev.text.strip()
-                    u_content_paginated.append({"type": "text", "text": ev.text, "text_elements": []})
+                    txt_blk = {"type": "text", "text": ev.text, "text_elements": []}
+                    u_content_rollout_event.append(txt_blk)
+                    u_content_sqlite_item.append(txt_blk)
                     u_content_wire.append({"type": "input_text", "text": ev.text})
-                if u_content_paginated:
+                if u_content_sqlite_item:
+                    client_uid = str(uuid.uuid4())
                     ord_idx, _, _ = emit_record(
                         ev_ts,
                         "event_msg",
                         {
                             "type": "item_completed",
-                            "item": {"type": "UserMessage", "id": u_id, "content": u_content_paginated},
+                            "thread_id": resolved_id,
+                            "turn_id": cur_turn.turn_id,
+                            "item": {
+                                "type": "UserMessage",
+                                "id": u_id,
+                                "client_id": client_uid,
+                                "content": u_content_rollout_event,
+                            },
                         },
                     )
-                    emit_record(
-                        ev_ts,
-                        "response_item",
-                        {"type": "message", "role": "user", "content": u_content_wire},
-                    )
+                    if u_content_wire:
+                        emit_record(
+                            ev_ts,
+                            "response_item",
+                            {"type": "message", "role": "user", "content": u_content_wire},
+                        )
                     projected_items.append(
                         (
                             cur_turn.turn_id,
@@ -957,8 +1031,8 @@ def prepare_codex_migration_payload(
                             {
                                 "type": "userMessage",
                                 "id": u_id,
-                                "clientId": str(uuid.uuid4()),
-                                "content": u_content_paginated,
+                                "clientId": client_uid,
+                                "content": u_content_sqlite_item,
                             },
                         )
                     )
@@ -966,43 +1040,73 @@ def prepare_codex_migration_payload(
                         cur_turn.first_user_item_id = u_id
                     if first_user_item_id is None:
                         first_user_item_id = u_id
-            elif ev.text:
+            elif ev.text or ev.media:
                 cur_turn = ensure_open_turn(ev_ts)
                 turn_has_response = True
-                a_id = f"msg_agenthub_{uuid.uuid4().hex[:20]}"
-                ord_idx, _, _ = emit_record(
-                    ev_ts,
-                    "event_msg",
-                    {
-                        "type": "item_completed",
-                        "item": {
-                            "type": "AgentMessage",
-                            "id": a_id,
-                            "content": [{"type": "Text", "text": ev.text}],
+                body_parts: list[str] = []
+                if ev.text and not (ev.text == "[Image]" and ev.media):
+                    body_parts.append(ev.text)
+                saved_assistant_imgs: list[Path] = []
+                if ev.media:
+                    eff_media_dir = sidecar_media_dir or (resolved_cwd / ".codex-media")
+                    for mi, mb in enumerate(ev.media):
+                        local_img = export_media_to_file(mb, eff_media_dir, f"assistant_img_{item_seq}_{mi}")
+                        if local_img is not None:
+                            saved_assistant_imgs.append(local_img)
+                            if local_img.resolve().as_posix() not in (ev.text or ""):
+                                body_parts.append(f"![{local_img.name}]({local_img.resolve().as_posix()})")
+                            media_migrated += 1
+                        elif mb.remote_url:
+                            body_parts.append(f"![image]({mb.remote_url})")
+                            media_migrated += 1
+                a_text = "\n\n".join(p for p in body_parts if p)
+                if a_text:
+                    a_id = f"msg_agenthub_{uuid.uuid4().hex[:20]}"
+                    ord_idx, _, _ = emit_record(
+                        ev_ts,
+                        "event_msg",
+                        {
+                            "type": "item_completed",
+                            "item": {
+                                "type": "AgentMessage",
+                                "id": a_id,
+                                "content": [{"type": "Text", "text": a_text}],
+                            },
                         },
-                    },
-                )
-                emit_record(
-                    ev_ts,
-                    "response_item",
-                    {
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{"type": "output_text", "text": ev.text}],
-                    },
-                )
-                projected_items.append(
-                    (
-                        cur_turn.turn_id,
-                        a_id,
-                        ord_idx,
-                        item_ms,
-                        "agentMessage",
-                        {"type": "agentMessage", "moderation": None, "id": a_id, "text": ev.text},
                     )
-                )
-                cur_turn.final_agent_item_id = a_id
-                final_agent_item_id = a_id
+                    emit_record(
+                        ev_ts,
+                        "response_item",
+                        {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": a_text}],
+                        },
+                    )
+                    projected_items.append(
+                        (
+                            cur_turn.turn_id,
+                            a_id,
+                            ord_idx,
+                            item_ms,
+                            "agentMessage",
+                            {"type": "agentMessage", "moderation": None, "id": a_id, "text": a_text},
+                        )
+                    )
+                    cur_turn.final_agent_item_id = a_id
+                    final_agent_item_id = a_id
+                for s_idx, simg in enumerate(saved_assistant_imgs):
+                    iv_id = f"imgv_{uuid.uuid4().hex[:16]}"
+                    projected_items.append(
+                        (
+                            cur_turn.turn_id,
+                            iv_id,
+                            len(records) - 1,
+                            item_ms + s_idx + 1,
+                            "imageView",
+                            {"type": "imageView", "id": iv_id, "path": str(simg.resolve())},
+                        )
+                    )
             continue
 
         if ev.kind == EventKind.TOOL_CALL:
@@ -1068,11 +1172,39 @@ def prepare_codex_migration_payload(
                     None,
                 ),
             )
+            # Support tool-returned images (screenshots, browser captures, MCP images)
+            wire_tool_images: list[dict[str, Any]] = []
+            saved_tool_imgs: list[Path] = []
+            if ev.media:
+                eff_media_dir = sidecar_media_dir or (resolved_cwd / ".codex-media")
+                for mi, mb in enumerate(ev.media):
+                    u_img = media_to_codex_url(mb)
+                    if u_img:
+                        wire_tool_images.append({"type": "input_image", "image_url": u_img})
+                    local_timg = export_media_to_file(mb, eff_media_dir, f"tool_img_{item_seq}_{mi}")
+                    if local_timg is not None:
+                        saved_tool_imgs.append(local_timg)
+                    if u_img or local_timg is not None:
+                        media_migrated += 1
+
+            wire_output: str | list[dict[str, Any]]
+            if wire_tool_images:
+                wire_output = ([{"type": "input_text", "text": out_str}] if out_str else []) + wire_tool_images
+            else:
+                wire_output = out_str
+
             ord_idx, _, _ = emit_record(
                 ev_ts,
                 "response_item",
-                {"type": "function_call_output", "call_id": cid, "output": out_str},
+                {"type": "function_call_output", "call_id": cid, "output": wire_output},
             )
+            desktop_out_str = out_str
+            for t_img in saved_tool_imgs:
+                desktop_out_str = (
+                    f"{desktop_out_str}\n[Tool Image: {t_img.resolve()}]"
+                    if desktop_out_str
+                    else f"[Tool Image: {t_img.resolve()}]"
+                )
             proj_type, proj_obj = _project_codex_desktop_tool_item(
                 cid=cid,
                 canonical_kind=canonical_kind,
@@ -1080,11 +1212,23 @@ def prepare_codex_migration_payload(
                 tinp=tinp,
                 raw_tool_name=raw_tname,
                 raw_tool_input=raw_tinp,
-                out_str=out_str,
+                out_str=desktop_out_str,
                 is_error=ev.is_error,
                 resolved_cwd=resolved_cwd,
             )
             projected_items.append((cur_turn.turn_id, cid, ord_idx, item_ms, proj_type, proj_obj))
+            for t_idx, t_img in enumerate(saved_tool_imgs):
+                iv_id = f"imgv_{uuid.uuid4().hex[:16]}"
+                projected_items.append(
+                    (
+                        cur_turn.turn_id,
+                        iv_id,
+                        ord_idx,
+                        item_ms + t_idx + 1,
+                        "imageView",
+                        {"type": "imageView", "id": iv_id, "path": str(t_img.resolve())},
+                    )
+                )
 
     if active_turn is None and not turns:
         ensure_open_turn(now_iso)
@@ -1113,6 +1257,7 @@ def prepare_codex_migration_payload(
         final_agent_item_id=final_agent_item_id,
         thinking_migrated=thinking_migrated,
         tools_translated=tools_translated,
+        media_migrated=media_migrated,
         external_outputs_relocated=external_outputs_relocated,
         compaction_applied=compaction_applied,
         warnings=warnings,

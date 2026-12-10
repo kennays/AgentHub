@@ -38,6 +38,8 @@ from app.adapters.common import (
     atomic_write_bytes,
     encode_jsonl,
     epoch_to_iso,
+    extract_markdown_local_media,
+    extract_tagged_media_from_text,
     iter_jsonl_safe,
     media_from_local_file,
     normalize_path_str,
@@ -146,13 +148,19 @@ class AntigravityDesktopSurface(BaseSessionSurface):
             if stype == "USER_INPUT":
                 raw_c = step.get("content") if isinstance(step.get("content"), str) else ""
                 cleaned, uploaded = clean_antigravity_user_input(raw_c)
+                cleaned, tagged_u_media = extract_tagged_media_from_text(cleaned)
                 if cleaned and not first_user_text:
                     first_user_text = cleaned
                 media_list: list[MediaBlock] = []
+                seen_u_paths: set[str] = set()
                 for up_str in uploaded:
                     up_p = Path(up_str)
                     if up_p.exists():
+                        seen_u_paths.add(str(up_p.resolve()).lower())
                         media_list.append(media_from_local_file(up_p))
+                for tm in tagged_u_media:
+                    if tm.local_path and str(Path(tm.local_path).resolve()).lower() not in seen_u_paths:
+                        media_list.append(tm)
                 if cleaned or media_list:
                     events.append(
                         IREvent(
@@ -226,6 +234,7 @@ class AntigravityDesktopSurface(BaseSessionSurface):
 
                 resp_txt = step.get("content")
                 if isinstance(resp_txt, str) and resp_txt.strip():
+                    md_media = extract_markdown_local_media(resp_txt)
                     events.append(
                         IREvent(
                             index=len(events),
@@ -233,6 +242,7 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                             role=Role.ASSISTANT,
                             timestamp=ts,
                             text=resp_txt,
+                            media=md_media,
                             provenance=prov,
                             extra_fields=extra_pr,
                         )
@@ -277,6 +287,7 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                     if isinstance(raw_out, (dict, list))
                     else str(raw_out or "")
                 )
+                out_str, tool_media = extract_tagged_media_from_text(out_str)
                 cid, tname = (
                     pending_tool_calls.popleft()
                     if pending_tool_calls
@@ -297,6 +308,7 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                         tool_call_id=cid,
                         text=out_str,
                         is_error=str(step.get("status") or "").upper().endswith("ERROR"),
+                        media=tool_media,
                         provenance=prov,
                     )
                 )

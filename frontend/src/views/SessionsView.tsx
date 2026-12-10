@@ -3,6 +3,7 @@ import { ArrowRightLeft, Brain, Download, Folder, Terminal, Wrench } from "lucid
 import { hubApi } from "../api/client";
 import type {
   IREvent,
+  MediaBlock,
   MigrationResult,
   SessionDetail,
   SessionSummary,
@@ -68,6 +69,11 @@ export function SessionsView({
 
   const buildDefaultMigTitle = (src: Vendor, dst: Vendor, rawTitle: string) =>
     `[${VENDOR_NAMES[src]}→${VENDOR_NAMES[dst]}] ${rawTitle}`;
+
+  const resolveMediaSrc = (m: MediaBlock) =>
+    m.asset_id
+      ? hubApi.mediaAssetUrl(m.asset_id)
+      : m.data_url || m.remote_url || (m.local_path ? hubApi.localMediaUrl(m.local_path) : "");
 
   const openMigrateDialog = () => {
     if (!selected) return;
@@ -349,6 +355,12 @@ export function SessionsView({
                         <div className="sv-fold-body">
                           {`[参数]\n${inputText}`}
                           {pairedResult ? `\n\n[返回结果]\n${pairedResult.text || "(空)"}` : ""}
+                          {pairedResult?.media?.map((m, mi) => {
+                            const src = resolveMediaSrc(m);
+                            return src ? (
+                              <img key={mi} className="sv-media-img" src={src} alt={m.filename || "tool-media"} />
+                            ) : null;
+                          })}
                         </div>
                       </details>
                     );
@@ -362,7 +374,15 @@ export function SessionsView({
                           <Wrench size={13} />
                           <span>工具返回: {ev.tool_name || ev.tool_call_id}</span>
                         </summary>
-                        <div className="sv-fold-body">{ev.text}</div>
+                        <div className="sv-fold-body">
+                          {ev.text}
+                          {ev.media.map((m, mi) => {
+                            const src = resolveMediaSrc(m);
+                            return src ? (
+                              <img key={mi} className="sv-media-img" src={src} alt={m.filename || "tool-media"} />
+                            ) : null;
+                          })}
+                        </div>
                       </details>
                     );
                   }
@@ -394,10 +414,7 @@ export function SessionsView({
                         <span>{formatShortTime(ev.timestamp)}</span>
                       </div>
                       {ev.media.map((m, mi) => {
-                        const src =
-                          m.data_url ||
-                          m.remote_url ||
-                          (m.local_path ? hubApi.localMediaUrl(m.local_path) : "");
+                        const src = resolveMediaSrc(m);
                         return src ? (
                           <img key={mi} className="sv-media-img" src={src} alt={m.filename || "media"} />
                         ) : null;
@@ -526,6 +543,7 @@ export function SessionsView({
                       : "仅命令行 CLI"}
                   ）！事件 {migResult.events_migrated} · 思考 {migResult.thinking_blocks_migrated} · 工具转换{" "}
                   {migResult.tool_calls_translated}
+                  {(migResult.media_migrated || 0) > 0 ? ` · 图片 ${migResult.media_migrated}` : ""}
                   {(migResult.external_outputs_relocated || 0) > 0
                     ? ` · 外置输出文件 ${migResult.external_outputs_relocated}`
                     : ""}

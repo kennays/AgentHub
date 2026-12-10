@@ -17,7 +17,9 @@ export type EventKind =
   | "extension";
 
 export interface MediaBlock {
+  asset_id?: string | null;
   media_type: string;
+  size_bytes?: number;
   data_url?: string | null;
   remote_url?: string | null;
   local_path?: string | null;
@@ -117,6 +119,7 @@ export interface MigrationResult {
   events_migrated: number;
   thinking_blocks_migrated: number;
   tool_calls_translated: number;
+  media_migrated?: number;
   external_outputs_relocated?: number;
   compaction_applied: boolean;
   warnings: string[];

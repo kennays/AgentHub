@@ -22,6 +22,8 @@ from app.adapters.base import BaseSessionSurface, SurfaceKind
 from app.adapters.common import (
     atomic_write_bytes,
     epoch_to_iso,
+    extract_markdown_local_media,
+    extract_tagged_media_from_text,
     normalize_path_str,
     project_name_from_path,
     readonly_sqlite_conn,
@@ -188,15 +190,17 @@ class AntigravityCliSurface(BaseSessionSurface):
                                 )
                             )
                         else:
-                            if not first_user_text:
-                                first_user_text = utxt
+                            cleaned_u, u_media = extract_tagged_media_from_text(utxt)
+                            if cleaned_u and not first_user_text:
+                                first_user_text = cleaned_u
                             events.append(
                                 IREvent(
                                     index=len(events),
                                     kind=EventKind.MESSAGE,
                                     role=Role.USER,
                                     timestamp=step_ts,
-                                    text=utxt,
+                                    text=cleaned_u or "[Image]",
+                                    media=u_media,
                                     provenance=prov,
                                 )
                             )
@@ -216,6 +220,7 @@ class AntigravityCliSurface(BaseSessionSurface):
                         )
                     resp_txt = (_first_str(inner, 1) or _first_str(inner, 8) or "").strip()
                     if resp_txt:
+                        md_media = extract_markdown_local_media(resp_txt)
                         events.append(
                             IREvent(
                                 index=len(events),
@@ -223,6 +228,7 @@ class AntigravityCliSurface(BaseSessionSurface):
                                 role=Role.ASSISTANT,
                                 timestamp=step_ts,
                                 text=resp_txt,
+                                media=md_media,
                                 provenance=prov,
                             )
                         )
@@ -256,6 +262,7 @@ class AntigravityCliSurface(BaseSessionSurface):
                     if res_b is not None:
                         rfields = _decode_pb_fields(res_b)
                         res_txt = _first_str(rfields, 1) or ""
+                    res_txt, t_media = extract_tagged_media_from_text(res_txt)
                     cid, tname = pending_calls.popleft() if pending_calls else (f"agy_gen_{idx}", "generic_tool")
                     events.append(
                         IREvent(
@@ -268,6 +275,7 @@ class AntigravityCliSurface(BaseSessionSurface):
                             tool_call_id=cid,
                             text=res_txt,
                             is_error=(status == STEP_STATUS_ERROR),
+                            media=t_media,
                             provenance=prov,
                         )
                     )
@@ -292,7 +300,7 @@ class AntigravityCliSurface(BaseSessionSurface):
             thinking_count=sum(1 for e in events if e.kind == EventKind.THINKING),
             compaction_count=sum(1 for e in events if e.kind == EventKind.COMPACTION),
             extension_count=sum(1 for e in events if e.kind == EventKind.EXTENSION),
-            has_media=False,
+            has_media=any(bool(e.media) for e in events),
             source_path=str(db_path),
             storage_channel="sqlite_cli",
             snippet=(first_user_text[:160] if first_user_text else title),

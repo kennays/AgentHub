@@ -34,6 +34,9 @@ _PERSISTED_OUTPUT_PATH_RE = re.compile(
     r"(<persisted-output>.*?Full output saved to:\s*)([^\r\n]+)",
     re.DOTALL,
 )
+_TAGGED_IMAGE_LINE_RE = re.compile(r"\n?\[(?:Tool|Uploaded|Assistant) Image:\s*([^\]]+)\]")
+_MD_LOCAL_IMG_RE = re.compile(r"!\[[^\]]*\]\(((?:[A-Za-z]:/|[A-Za-z]:\\|/)[^)\r\n]+)\)")
+_IMG_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 
 PORTABLE_IMAGE_MEDIA_TYPES = {
     "image/gif",
@@ -265,31 +268,33 @@ def media_from_data_or_url(url_value: Any) -> MediaBlock | None:
     return media_from_local_file(Path(url_value))
 
 
-def media_from_local_file(file_path: Path, *, inline_limit_bytes: int = 8 * 1024 * 1024) -> MediaBlock:
+def media_from_local_file(file_path: Path) -> MediaBlock:
+    """Construct lightweight MediaBlock pointer to a local file without base64 bloat.
+
+    Binary deduplication into `data/media/<sha256>` is handled by `MediaAssetStore`, and
+    base64 encoding is performed strictly on-the-fly during target export when needed.
+    """
     mime, _ = mimetypes.guess_type(str(file_path))
-    mtype = mime or "application/octet-stream"
-    data_url: str | None = None
-    if mtype in PORTABLE_IMAGE_MEDIA_TYPES and file_path.is_file():
+    mtype = mime or "image/png"
+    size_b = 0
+    if file_path.is_file():
         try:
-            size = file_path.stat().st_size
-            if 0 < size <= inline_limit_bytes:
-                b64 = base64.b64encode(file_path.read_bytes()).decode("ascii")
-                data_url = f"data:{mtype};base64,{b64}"
+            size_b = file_path.stat().st_size
         except OSError:
-            pass
+            size_b = 0
     return MediaBlock(
         media_type=mtype,
-        data_url=data_url,
+        size_bytes=size_b,
+        data_url=None,
         local_path=str(file_path),
         filename=file_path.name,
     )
 
 
-def media_to_claude_source(media: MediaBlock) -> dict[str, str] | None:
-    data_url = media.data_url
-    if not data_url and media.local_path:
-        hydrated = media_from_local_file(Path(media.local_path))
-        data_url = hydrated.data_url
+def media_to_claude_source(media: MediaBlock, *, media_root: Path | None = None) -> dict[str, str] | None:
+    from app.services.media_store import resolve_media_to_data_url
+
+    data_url = resolve_media_to_data_url(media, media_root=media_root)
     if data_url and data_url.startswith("data:"):
         header, sep, data = data_url.partition(",")
         if sep and header.endswith(";base64") and data:
@@ -301,16 +306,46 @@ def media_to_claude_source(media: MediaBlock) -> dict[str, str] | None:
     return None
 
 
-def media_to_codex_url(media: MediaBlock) -> str | None:
-    if media.data_url:
-        return media.data_url
-    if media.local_path:
-        hydrated = media_from_local_file(Path(media.local_path))
-        if hydrated.data_url:
-            return hydrated.data_url
+def media_to_codex_url(media: MediaBlock, *, media_root: Path | None = None) -> str | None:
+    from app.services.media_store import resolve_media_to_data_url
+
+    data_url = resolve_media_to_data_url(media, media_root=media_root)
+    if data_url:
+        return data_url
     if media.remote_url:
         return media.remote_url
     return None
+
+
+def extract_tagged_media_from_text(text: str | None) -> tuple[str, list[MediaBlock]]:
+    """Extract `[Tool Image: <path>]` / `[Uploaded Image: <path>]` markers back into MediaBlocks."""
+    if not text or " Image:" not in text:
+        return text or "", []
+    found: list[MediaBlock] = []
+    for raw_p in _TAGGED_IMAGE_LINE_RE.findall(text):
+        p = Path(raw_p.strip())
+        if p.is_file():
+            found.append(media_from_local_file(p))
+    if not found:
+        return text, []
+    cleaned = _TAGGED_IMAGE_LINE_RE.sub("", text).strip()
+    return cleaned, found
+
+
+def extract_markdown_local_media(text: str | None) -> list[MediaBlock]:
+    """Extract local disk image files referenced via Markdown `![alt](<local_path>)` in Assistant replies."""
+    if not text or "![" not in text:
+        return []
+    found: list[MediaBlock] = []
+    seen: set[str] = set()
+    for raw_p in _MD_LOCAL_IMG_RE.findall(text):
+        cand = Path(raw_p.strip())
+        if cand.suffix.lower() in _IMG_SUFFIXES and cand.is_file():
+            key = str(cand.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                found.append(media_from_local_file(cand))
+    return found
 
 
 def has_meaningful_compaction_summary(ev: IREvent) -> bool:
