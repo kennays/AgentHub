@@ -45,6 +45,24 @@ def load_local_dotenv() -> None:
             os.environ[k] = v
 
 
+def maybe_reexec_configured_python() -> None:
+    """Only re-exec if the developer explicitly configured `AGENTHUB_PYTHON` in `local/.env.local`."""
+    load_local_dotenv()
+    configured = os.environ.get("AGENTHUB_PYTHON", "").strip()
+    if not configured or os.environ.get("AGENTHUB_REEXEC_DONE") == "1":
+        return
+    target = Path(configured).expanduser().resolve()
+    if not target.is_file():
+        raise RuntimeError(f"local/.env.local 中配置的 AGENTHUB_PYTHON 不存在: {target}")
+    if Path(sys.executable).resolve() == target:
+        return
+    import subprocess
+
+    env = dict(os.environ)
+    env["AGENTHUB_REEXEC_DONE"] = "1"
+    raise SystemExit(subprocess.call([str(target), *sys.argv], env=env))
+
+
 def check_python_dependencies(*, require_webview: bool = False) -> None:
     """Verify required packages exist in the active `sys.executable` environment."""
     required = ["fastapi", "uvicorn", "pydantic", "tomli_w"]
@@ -61,7 +79,7 @@ def check_python_dependencies(*, require_webview: bool = False) -> None:
 
 
 def resolve_toolchain(*, require_webview: bool = False) -> LocalToolchain:
-    load_local_dotenv()
+    maybe_reexec_configured_python()
     check_python_dependencies(require_webview=require_webview)
 
     is_win = platform.system().lower() == "windows"
