@@ -509,8 +509,18 @@ export function SessionsView({
                     lineHeight: 1.5,
                   }}
                 >
-                  💡 <b>桌面端显示提示</b>：若 {VENDOR_NAMES[migResult.target_vendor]} 桌面客户端当前正处于打开状态，请切回该客户端按{" "}
-                  <code>Ctrl+R</code> 重载窗口（或重启一次客户端），即可在侧边栏和会话搜索中立即看到该对话。
+                  💡 <b>桌面端显示提示</b>：
+                  {migResult.target_vendor === "antigravity" ? (
+                    <>
+                      Antigravity 桌面端的侧边栏索引由后台 <code>language_server</code> 进程常驻内存维护，请
+                      <b>完全关闭并重启一次 Antigravity 客户端</b>（仅 <code>Ctrl+R</code> 不会重启后台进程），即可在侧边栏对应项目下看到并点开该对话。
+                    </>
+                  ) : (
+                    <>
+                      若 {VENDOR_NAMES[migResult.target_vendor]} 桌面客户端当前正处于打开状态，请切回该客户端按{" "}
+                      <code>Ctrl+R</code> 重载窗口（或重启一次客户端），即可在侧边栏和会话搜索中立即看到该对话。
+                    </>
+                  )}
                 </div>
                 <div style={{ marginTop: 6, fontWeight: 600 }}>或点击复制 CLI 续聊命令：</div>
                 <pre

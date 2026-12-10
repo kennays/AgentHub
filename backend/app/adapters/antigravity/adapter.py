@@ -68,10 +68,12 @@ class AntigravityAdapter(ComposedAgentAdapter):
             raise ValueError("不支持同厂商迁移（Antigravity -> Antigravity），请直接使用原生平台能力。")
 
         target_agy_home = (target_home_override or self.agy_home).expanduser().resolve()
+        effective_cfg_home = self.config_home if target_home_override is None else (target_agy_home.parent / "config")
         prepared = prepare_antigravity_migration_payload(
             source_session,
             request,
             target_agy_home=target_agy_home,
+            config_home=effective_cfg_home,
         )
 
         # Forked distribution: 1) Core SQLite conversation DB, 2) Desktop sidecars + summary/FTS5 index

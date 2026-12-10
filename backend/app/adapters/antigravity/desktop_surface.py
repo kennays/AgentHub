@@ -24,12 +24,13 @@ from app.adapters.antigravity.core import (
     PBTXT_TITLE_RE,
     WIN_PATH_IN_TEXT_RE,
     PreparedAntigravityMigration,
-    build_traj_meta_pb,
     clean_antigravity_user_input,
     decode_pbtxt_escaped_utf8,
     format_antigravity_file_uri,
+    format_antigravity_unencoded_file_uri,
     pb_bytes,
     pb_text,
+    pb_timestamp_from_iso,
     pb_varint,
 )
 from app.adapters.base import BaseSessionSurface, SurfaceKind
@@ -408,12 +409,11 @@ class AntigravityDesktopSurface(BaseSessionSurface):
         now_sql_dt = now_dt.strftime("%Y-%m-%d %H:%M:%S.%f+00:00")
 
         ws_uri = format_antigravity_file_uri(prepared.target_cwd) if prepared.has_explicit_cwd else ""
-        ws_uris_json = json.dumps([ws_uri]) if prepared.has_explicit_cwd else ""
-        project_id = (
-            str(uuid.uuid5(uuid.NAMESPACE_URL, ws_uri))
-            if prepared.has_explicit_cwd
-            else "outside-of-project"
+        unencoded_ws_uri = (
+            format_antigravity_unencoded_file_uri(prepared.target_cwd) if prepared.has_explicit_cwd else ""
         )
+        ws_uris_json = json.dumps([ws_uri]) if prepared.has_explicit_cwd else ""
+        project_id = prepared.project_id
         step_count = len(prepared.db_rows)
 
         summaries_db = target_agy_home / "conversation_summaries.db"
@@ -426,23 +426,13 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                 actual_cols = {
                     r[1] for r in conn.execute("PRAGMA table_info('conversation_summaries')").fetchall()
                 }
-                if prepared.has_explicit_cwd and "workspace_uris" in actual_cols and "project_id" in actual_cols:
-                    existing_proj = conn.execute(
-                        "SELECT project_id FROM conversation_summaries WHERE workspace_uris = ? AND project_id != '' LIMIT 1",
-                        (ws_uris_json,),
-                    ).fetchone()
-                    if existing_proj and existing_proj[0]:
-                        project_id = str(existing_proj[0])
-
                 mod_pb = pb_varint(1, now_sec) + (pb_varint(2, now_nanos) if now_nanos else b"")
-                start_dt = datetime.fromisoformat(prepared.started_at.replace("Z", "+00:00")).astimezone(UTC)
-                create_pb = pb_varint(1, int(start_dt.timestamp()))
-                traj_meta_pb = build_traj_meta_pb(
-                    conversation_id=prepared.target_id,
-                    started_at=prepared.started_at,
-                    cwd=prepared.target_cwd,
-                    has_workspace=prepared.has_explicit_cwd,
-                    project_id=project_id,
+                create_pb = pb_timestamp_from_iso(prepared.started_at)
+                ann_pb = (
+                    pb_text(1, prepared.title)
+                    + pb_bytes(7, mod_pb)
+                    + pb_varint(12, 1)
+                    + pb_varint(19, 3)
                 )
                 raw_summary_pb = (
                     pb_text(1, prepared.title)
@@ -453,18 +443,22 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                     + pb_bytes(7, create_pb)
                 )
                 if prepared.has_explicit_cwd:
-                    raw_summary_pb += pb_bytes(9, pb_text(1, ws_uri))
+                    raw_summary_pb += pb_bytes(
+                        9, pb_text(1, unencoded_ws_uri) + pb_text(2, unencoded_ws_uri)
+                    )
                 raw_summary_pb += (
                     pb_bytes(10, mod_pb)
-                    + pb_bytes(15, pb_text(1, prepared.first_user_preview))
+                    + pb_bytes(15, ann_pb)
                     + pb_varint(16, prepared.last_user_step_idx)
-                    + pb_bytes(17, traj_meta_pb)
+                    + pb_bytes(17, prepared.traj_meta_pb)
+                    + pb_varint(22, 4)
+                    + pb_varint(28, 4)
                 )
 
                 candidate: dict[str, Any] = {
                     "conversation_id": prepared.target_id,
                     "title": prepared.title,
-                    "preview": prepared.first_user_preview,
+                    "preview": prepared.title,
                     "step_count": step_count,
                     "last_modified_time": now_sql_dt,
                     "workspace_uris": ws_uris_json,

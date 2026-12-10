@@ -122,9 +122,11 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
             re_loaded = re_adapter_x.load_session(res.target_session_id)
             assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
         elif dst_v == Vendor.ANTIGRAVITY:
-            # Verify generated SQLite DB integrity check passes
+            # Verify generated SQLite DB integrity check & Antigravity 2.39.0 user_version=1 initialization!
             conn = sqlite3.connect(res.target_path)
             assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+            assert conn.execute("PRAGMA page_size").fetchone() == (32768,)
             step_cnt = conn.execute("SELECT COUNT(*) FROM steps").fetchone()[0]
             conn.close()
             assert step_cnt > 0

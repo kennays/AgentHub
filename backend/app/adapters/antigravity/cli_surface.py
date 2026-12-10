@@ -43,6 +43,8 @@ class AntigravityCliSurface(BaseSessionSurface):
             started_at=prepared.started_at,
             cwd=prepared.target_cwd,
             has_workspace=prepared.has_explicit_cwd,
+            project_id=prepared.project_id,
+            traj_meta_pb=prepared.traj_meta_pb,
             trajectory_source=trajectory_source,
         )
         conv_db_path = target_agy_home / "conversations" / f"{prepared.target_id}.db"

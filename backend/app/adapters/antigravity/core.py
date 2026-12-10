@@ -1,6 +1,7 @@
 """Antigravity shared protocol core (Protobuf wire primitives, step codecs, and migration preparation).
 
-Shared across Antigravity CLI (`conversations/<id>.db`) and Antigravity Desktop (`brain/` + `conversation_summaries.db`).
+Validated against Windows Antigravity Desktop 2.39.0 (`PRAGMA user_version = 1`, `page_size = 32768`,
+native `TrajectoryMetadata` field 1/2/3/6/7/18/25 layout, and native collapsible thinking field 3).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from app.adapters.common import atomic_write_bytes, utc_now_iso, valid_rfc3339
 from app.models.ir import EventKind, IRSession, MediaBlock, MigrationRequest, Role, Vendor
@@ -34,11 +35,11 @@ STEP_PAYLOAD_FIELDS = {
     STEP_TYPE_GENERIC: 140,
 }
 
-# Trajectory source identifiers observed across Antigravity surfaces
 TRAJECTORY_SOURCE_DESKTOP = 1
 TRAJECTORY_SOURCE_CLI = 17
+ANTIGRAVITY_DB_USER_VERSION = 1
+ANTIGRAVITY_DB_PAGE_SIZE = 32768
 
-# Antigravity rule file limit is 24KB; chunk safely at 22KB when syncing large global instructions
 ANTIGRAVITY_RULE_MAX_BYTES = 22000
 
 PBTXT_TITLE_RE = re.compile(rb'title:\s*"((?:[^"\\]|\\.)*)"')
@@ -98,6 +99,13 @@ def pb_text(field_num: int, text: str) -> bytes:
     return pb_bytes(field_num, text.encode("utf-8"))
 
 
+def pb_timestamp_from_iso(iso_ts: str) -> bytes:
+    dt = datetime.fromisoformat(iso_ts.replace("Z", "+00:00")).astimezone(UTC)
+    secs = int(dt.timestamp())
+    nanos = dt.microsecond * 1000
+    return pb_varint(1, secs) + (pb_varint(2, nanos) if nanos else b"")
+
+
 def clean_antigravity_user_input(raw_content: str) -> tuple[str, list[str]]:
     """Strip <USER_REQUEST> wrapper and extract uploaded image paths from <ADDITIONAL_METADATA>."""
     uploaded_paths: list[str] = []
@@ -121,11 +129,77 @@ def clean_antigravity_user_input(raw_content: str) -> tuple[str, list[str]]:
 
 
 def format_antigravity_file_uri(cwd: Path) -> str:
-    """Format Windows/POSIX workspace path into Antigravity Desktop's canonical file URI (e.g. file:///d%3A/Proj)."""
+    """Format workspace path into Antigravity's URL-encoded file URI (e.g. file:///d%3A/AgentHub)."""
     norm = str(cwd.resolve()).replace("\\", "/")
     if len(norm) >= 2 and norm[1] == ":":
         norm = f"{norm[0].lower()}:{norm[2:]}"
     return "file:///" + quote(norm.lstrip("/"), safe="/")
+
+
+def format_antigravity_unencoded_file_uri(cwd: Path) -> str:
+    """Format workspace path into Antigravity WorkspaceInfo's unencoded colon URI (e.g. file:///d:/AgentHub)."""
+    norm = str(cwd.resolve()).replace("\\", "/")
+    if len(norm) >= 2 and norm[1] == ":":
+        norm = f"{norm[0].lower()}:{norm[2:]}"
+    return "file:///" + quote(norm.lstrip("/"), safe="/:")
+
+
+def resolve_antigravity_project_id(
+    cwd: Path,
+    *,
+    has_workspace: bool,
+    config_home: Path | None = None,
+    summaries_db: Path | None = None,
+) -> str:
+    """Resolve registered Antigravity project_id from ~/.gemini/config/projects/*.json or conversation_summaries.db.
+
+    Never invent an unregistered UUID: Antigravity's sidebar and sandbox_gates.go require either a
+    registered project UUID (matching `<config_home>/projects/<id>.json`) or `'outside-of-project'`.
+    """
+    if not has_workspace:
+        return "outside-of-project"
+
+    ws_uri_encoded = format_antigravity_file_uri(cwd)
+    target_norm = unquote(ws_uri_encoded).lower().rstrip("/")
+
+    if config_home is not None:
+        proj_dir = config_home / "projects"
+        if proj_dir.is_dir():
+            for jf in sorted(proj_dir.glob("*.json")):
+                try:
+                    doc = json.loads(jf.read_text(encoding="utf-8", errors="replace"))
+                    pid = str(doc.get("id") or jf.stem).strip()
+                    pres = doc.get("projectResources")
+                    resources = pres.get("resources") if isinstance(pres, dict) else pres
+                    if isinstance(resources, list):
+                        for item in resources:
+                            if not isinstance(item, dict):
+                                continue
+                            f_uri = item.get("folderUri")
+                            if not f_uri and isinstance(item.get("gitFolder"), dict):
+                                f_uri = item["gitFolder"].get("folderUri")
+                            if isinstance(f_uri, str) and unquote(f_uri).lower().rstrip("/") == target_norm:
+                                return pid
+                except Exception:
+                    continue
+
+    if summaries_db is not None and summaries_db.is_file():
+        ws_uris_json = json.dumps([ws_uri_encoded])
+        try:
+            conn = sqlite3.connect(f"file:{summaries_db}?mode=ro", uri=True, timeout=5.0)
+            try:
+                row = conn.execute(
+                    "SELECT project_id FROM conversation_summaries WHERE workspace_uris = ? AND project_id != '' LIMIT 1",
+                    (ws_uris_json,),
+                ).fetchone()
+                if row and row[0]:
+                    return str(row[0])
+            finally:
+                conn.close()
+        except Exception:
+            pass
+
+    return "outside-of-project"
 
 
 def build_traj_meta_pb(
@@ -135,17 +209,24 @@ def build_traj_meta_pb(
     cwd: Path,
     has_workspace: bool,
     project_id: str = "outside-of-project",
+    session_token_id: str | None = None,
 ) -> bytes:
-    dt = datetime.fromisoformat(started_at.replace("Z", "+00:00")).astimezone(UTC)
-    secs = int(dt.timestamp())
-    nanos = dt.microsecond * 1000
-    ts_pb = pb_varint(1, secs) + (pb_varint(2, nanos) if nanos else b"")
-    pb = pb_bytes(2, ts_pb) + pb_text(6, conversation_id)
+    """Encode Antigravity 2.39.0 TrajectoryMetadata protobuf wire message."""
+    ts_pb = pb_timestamp_from_iso(started_at)
+    pb = b""
     if has_workspace:
-        ws_uri = format_antigravity_file_uri(cwd)
-        ws_pb = pb_text(1, ws_uri) + pb_text(2, ws_uri)
-        pb += pb_bytes(7, ws_pb)
-    pb += pb_bytes(9, ts_pb) + pb_bytes(10, ts_pb) + pb_text(18, project_id)
+        unencoded_uri = format_antigravity_unencoded_file_uri(cwd)
+        ws_info_pb = pb_text(1, unencoded_uri) + pb_text(2, unencoded_uri)
+        pb += pb_bytes(1, ws_info_pb)
+    pb += (
+        pb_bytes(2, ts_pb)
+        + pb_text(3, session_token_id or str(uuid.uuid4()))
+        + pb_text(6, conversation_id)
+    )
+    if has_workspace:
+        # Field 7 in TrajectoryMetadata is `repeated string workspace_uris` (MUST be UTF-8 string!)
+        pb += pb_text(7, format_antigravity_file_uri(cwd))
+    pb += pb_text(18, project_id) + pb_varint(25, 1)
     return pb
 
 
@@ -157,20 +238,17 @@ def build_antigravity_sqlite_bytes(
     started_at: str,
     cwd: Path,
     has_workspace: bool = True,
+    project_id: str = "outside-of-project",
+    traj_meta_pb: bytes | None = None,
     trajectory_source: int = TRAJECTORY_SOURCE_DESKTOP,
 ) -> bytes:
-    """Construct Windows-safe SQLite conversation DB bytes for Antigravity."""
-    proj_id = (
-        str(uuid.uuid5(uuid.NAMESPACE_URL, format_antigravity_file_uri(cwd)))
-        if has_workspace
-        else "outside-of-project"
-    )
-    traj_meta_pb = build_traj_meta_pb(
+    """Construct Windows-safe SQLite conversation DB bytes with `PRAGMA user_version = 1`."""
+    resolved_meta_pb = traj_meta_pb or build_traj_meta_pb(
         conversation_id=conversation_id,
         started_at=started_at,
         cwd=cwd,
         has_workspace=has_workspace,
-        project_id=proj_id,
+        project_id=project_id,
     )
 
     tmp_dir = tempfile.mkdtemp(prefix="agenthub-agy-build-")
@@ -178,33 +256,36 @@ def build_antigravity_sqlite_bytes(
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(str(tmp_db))
+        # Must set page_size and user_version=1 so Antigravity 2.39.0 recognizes the DB as initialized!
+        conn.execute(f"PRAGMA page_size={ANTIGRAVITY_DB_PAGE_SIZE}")
         conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute(f"PRAGMA user_version={ANTIGRAVITY_DB_USER_VERSION}")
         conn.executescript(
             """
-            CREATE TABLE trajectory_meta (
-              trajectory_id text, cascade_id text, trajectory_type integer, source integer,
-              PRIMARY KEY (trajectory_id)
+            CREATE TABLE `trajectory_meta` (
+              `trajectory_id` text, `cascade_id` text, `trajectory_type` integer, `source` integer,
+              PRIMARY KEY (`trajectory_id`)
             );
-            CREATE TABLE steps (
-              idx integer, step_type integer NOT NULL DEFAULT 0,
-              status integer NOT NULL DEFAULT 0,
-              has_subtrajectory numeric NOT NULL DEFAULT false,
-              metadata blob, error_details blob, permissions blob, task_details blob,
-              render_info blob, step_payload blob,
-              step_format integer NOT NULL DEFAULT 0,
-              PRIMARY KEY (idx)
+            CREATE TABLE `steps` (
+              `idx` integer, `step_type` integer NOT NULL DEFAULT 0,
+              `status` integer NOT NULL DEFAULT 0,
+              `has_subtrajectory` numeric NOT NULL DEFAULT false,
+              `metadata` blob, `error_details` blob, `permissions` blob, `task_details` blob,
+              `render_info` blob, `step_payload` blob,
+              `step_format` integer NOT NULL DEFAULT 0,
+              PRIMARY KEY (`idx`)
             );
-            CREATE INDEX idx_steps_status ON steps(status);
-            CREATE INDEX idx_steps_step_type ON steps(step_type);
-            CREATE TABLE gen_metadata (
-              idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx)
+            CREATE INDEX `idx_steps_status` ON `steps`(`status`);
+            CREATE INDEX `idx_steps_step_type` ON `steps`(`step_type`);
+            CREATE TABLE `gen_metadata` (
+              `idx` integer, `data` blob, `size` integer NOT NULL DEFAULT 0, PRIMARY KEY (`idx`)
             );
-            CREATE TABLE executor_metadata (idx integer, data blob, PRIMARY KEY (idx));
-            CREATE TABLE parent_references (idx integer, data blob, PRIMARY KEY (idx));
-            CREATE TABLE trajectory_metadata_blob (
-              id text DEFAULT "main", data blob, PRIMARY KEY (id)
+            CREATE TABLE `executor_metadata` (`idx` integer, `data` blob, PRIMARY KEY (`idx`));
+            CREATE TABLE `parent_references` (`idx` integer, `data` blob, PRIMARY KEY (`idx`));
+            CREATE TABLE `trajectory_metadata_blob` (
+              `id` text DEFAULT "main", `data` blob, PRIMARY KEY (`id`)
             );
-            CREATE TABLE battle_mode_infos (idx integer, data blob, PRIMARY KEY (idx));
+            CREATE TABLE `battle_mode_infos` (`idx` integer, `data` blob, PRIMARY KEY (`idx`));
             """
         )
         conn.execute(
@@ -216,7 +297,7 @@ def build_antigravity_sqlite_bytes(
             "VALUES(?,?,?,0,?,?,0)",
             rows,
         )
-        conn.execute("INSERT INTO trajectory_metadata_blob(id,data) VALUES('main',?)", (traj_meta_pb,))
+        conn.execute("INSERT INTO trajectory_metadata_blob(id,data) VALUES('main',?)", (resolved_meta_pb,))
         conn.commit()
         conn.close()
         conn = None
@@ -264,6 +345,8 @@ class PreparedAntigravityMigration:
     trajectory_id: str
     target_cwd: Path
     has_explicit_cwd: bool
+    project_id: str
+    traj_meta_pb: bytes
     started_at: str
     title: str
     first_user_preview: str
@@ -283,10 +366,12 @@ def prepare_antigravity_migration_payload(
     request: MigrationRequest,
     *,
     target_agy_home: Path,
+    config_home: Path | None = None,
 ) -> PreparedAntigravityMigration:
-    """Project unified IRSession into Antigravity Protobuf step rows and transcript JSONL lines."""
+    """Project unified IRSession into Antigravity 2.39.0 Protobuf step rows and transcript JSONL lines."""
     target_id = str(uuid.uuid4())
     trajectory_id = str(uuid.uuid4())
+    turn_group_uuid = str(uuid.uuid4())
     raw_cwd = (request.target_cwd or source_session.project_path or "").strip()
     has_explicit_cwd = bool(raw_cwd)
     if has_explicit_cwd:
@@ -297,6 +382,20 @@ def prepare_antigravity_migration_payload(
 
     fallback_ts = valid_rfc3339(source_session.created_at) or utc_now_iso()
     title = request.custom_title or f"[{source_session.vendor.value}→antigravity] {source_session.title}"
+
+    project_id = resolve_antigravity_project_id(
+        target_cwd,
+        has_workspace=has_explicit_cwd,
+        config_home=config_home,
+        summaries_db=target_agy_home / "conversation_summaries.db",
+    )
+    traj_meta_pb = build_traj_meta_pb(
+        conversation_id=target_id,
+        started_at=fallback_ts,
+        cwd=target_cwd,
+        has_workspace=has_explicit_cwd,
+        project_id=project_id,
+    )
 
     events = list(source_session.events)
     compaction_applied = False
@@ -324,10 +423,26 @@ def prepare_antigravity_migration_payload(
     user_fts_parts: list[str] = []
     agent_fts_parts: list[str] = []
 
-    def append_db_step(step_type: int, status: int, inner_payload: bytes, extra_meta: bytes = b"") -> int:
+    def append_db_step(
+        step_type: int,
+        status: int,
+        inner_payload: bytes,
+        *,
+        step_ts: str,
+        extra_meta: bytes = b"",
+    ) -> int:
         idx = len(db_rows)
-        ref = pb_text(1, trajectory_id) + pb_varint(2, idx) + pb_text(4, target_id)
-        meta = extra_meta + pb_bytes(20, ref)
+        step_ts_pb = pb_timestamp_from_iso(step_ts)
+        source_enum = 4 if step_type == STEP_TYPE_USER_INPUT else 2
+        ref = pb_text(1, trajectory_id) + (pb_varint(2, idx) if idx > 0 else b"") + pb_text(4, target_id)
+        meta = (
+            pb_bytes(1, step_ts_pb)
+            + pb_varint(3, source_enum)
+            + extra_meta
+            + pb_text(12, turn_group_uuid)
+            + pb_bytes(20, ref)
+            + pb_text(35, uuid.uuid4().hex)
+        )
         outer = (
             pb_varint(1, step_type)
             + pb_varint(4, status)
@@ -337,12 +452,25 @@ def prepare_antigravity_migration_payload(
         db_rows.append((idx, step_type, status, meta, outer))
         return idx
 
+    def make_user_payload(body: str) -> bytes:
+        text_val = body or "[Image]"
+        return (
+            pb_text(2, text_val)
+            + pb_bytes(3, pb_text(1, text_val))
+            + pb_text(19, str(uuid.uuid4()))
+        )
+
     for ev in events:
         ev_ts = valid_rfc3339(ev.timestamp) or fallback_ts
 
         if ev.kind == EventKind.COMPACTION:
             summary_note = f"[Migrated Context Compaction Summary from {source_session.vendor.value}]\n{ev.text or ''}".strip()
-            idx = append_db_step(STEP_TYPE_USER_INPUT, STEP_STATUS_DONE, pb_text(2, summary_note))
+            idx = append_db_step(
+                STEP_TYPE_USER_INPUT,
+                STEP_STATUS_DONE,
+                make_user_payload(summary_note),
+                step_ts=ev_ts,
+            )
             transcript_lines.append(
                 {
                     "step_index": idx,
@@ -383,7 +511,12 @@ def prepare_antigravity_migration_payload(
                     f"\n<ADDITIONAL_METADATA>\nThe user has uploaded {len(saved_media_paths)} image(s):\n"
                     f"{bullets}\n</ADDITIONAL_METADATA>"
                 )
-            idx = append_db_step(STEP_TYPE_USER_INPUT, STEP_STATUS_DONE, pb_text(2, user_body or "[Image]"))
+            idx = append_db_step(
+                STEP_TYPE_USER_INPUT,
+                STEP_STATUS_DONE,
+                make_user_payload(user_body),
+                step_ts=ev_ts,
+            )
             last_user_step_idx = idx
             transcript_lines.append(
                 {
@@ -398,8 +531,15 @@ def prepare_antigravity_migration_payload(
             continue
 
         if ev.kind == EventKind.EXTENSION and ev.text:
-            planner_pb = pb_text(1, ev.text) + pb_text(6, str(uuid.uuid4()))
-            idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb)
+            msg_uid = str(uuid.uuid4())
+            planner_pb = (
+                pb_text(1, ev.text)
+                + pb_text(6, msg_uid)
+                + pb_text(8, ev.text)
+                + pb_varint(12, 2)
+                + pb_text(15, msg_uid)
+            )
+            idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb, step_ts=ev_ts)
             transcript_lines.append(
                 {
                     "step_index": idx,
@@ -418,14 +558,20 @@ def prepare_antigravity_migration_payload(
             visible_text = ev.text or ""
             if visible_text.strip():
                 agent_fts_parts.append(visible_text.strip())
-            db_text = (
-                f"<thinking>\n{combined_thinking}\n</thinking>\n\n{visible_text}".strip()
-                if combined_thinking
-                else visible_text
-            )
-            if db_text:
-                planner_pb = pb_text(1, db_text) + pb_text(6, str(uuid.uuid4()))
-                idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb)
+            if visible_text or combined_thinking:
+                msg_uid = str(uuid.uuid4())
+                planner_pb = b""
+                if visible_text:
+                    planner_pb += pb_text(1, visible_text)
+                if combined_thinking:
+                    # Field 3 is Antigravity's native collapsible Thinking block!
+                    planner_pb += pb_text(3, combined_thinking)
+                planner_pb += pb_text(6, msg_uid)
+                if visible_text:
+                    planner_pb += pb_text(8, visible_text)
+                planner_pb += pb_varint(12, 2) + pb_text(15, msg_uid)
+
+                idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb, step_ts=ev_ts)
                 t_rec: dict[str, Any] = {
                     "step_index": idx,
                     "source": "MODEL",
@@ -453,13 +599,20 @@ def prepare_antigravity_migration_payload(
 
             args_json = json.dumps(tinp, ensure_ascii=False, separators=(",", ":"))
             native_call = pb_text(1, target_cid) + pb_text(2, tname) + pb_text(3, args_json)
-            planner_pb = pb_text(6, str(uuid.uuid4())) + pb_bytes(7, native_call)
+            msg_uid = str(uuid.uuid4())
             combined_thinking = "\n\n".join(pending_thinking) if pending_thinking else None
             pending_thinking.clear()
+            planner_pb = b""
             if combined_thinking:
-                planner_pb = pb_text(1, f"<thinking>\n{combined_thinking}\n</thinking>") + planner_pb
+                planner_pb += pb_text(3, combined_thinking)
+            planner_pb += (
+                pb_text(6, msg_uid)
+                + pb_bytes(7, native_call)
+                + pb_varint(12, 2)
+                + pb_text(15, msg_uid)
+            )
 
-            idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb)
+            idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb, step_ts=ev_ts)
             t_rec = {
                 "step_index": idx,
                 "source": "MODEL",
@@ -489,16 +642,27 @@ def prepare_antigravity_migration_payload(
                 tinp = {}
 
             res_txt = ev.text or ""
+            arg_entries = b""
+            if isinstance(tinp, dict):
+                for k, v in list(tinp.items())[:20]:
+                    v_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                    arg_entries += pb_bytes(1, pb_text(1, str(k)) + pb_text(2, v_str[:2000]))
             link_entry = pb_text(1, "session_migrate_call_id") + pb_text(2, cid)
             gen_res = pb_text(1, res_txt) + pb_bytes(2, link_entry)
-            gen_pb = pb_bytes(2, gen_res)
+            gen_pb = arg_entries + pb_bytes(2, gen_res)
             native_call = (
                 pb_text(1, cid)
                 + pb_text(2, tname)
                 + pb_text(3, json.dumps(tinp, ensure_ascii=False, separators=(",", ":")))
             )
             st_code = STEP_STATUS_ERROR if ev.is_error else STEP_STATUS_DONE
-            idx = append_db_step(STEP_TYPE_GENERIC, st_code, gen_pb, extra_meta=pb_bytes(4, native_call))
+            idx = append_db_step(
+                STEP_TYPE_GENERIC,
+                st_code,
+                gen_pb,
+                step_ts=ev_ts,
+                extra_meta=pb_bytes(4, native_call),
+            )
             transcript_lines.append(
                 {
                     "step_index": idx,
@@ -510,8 +674,31 @@ def prepare_antigravity_migration_payload(
                 }
             )
 
+    if pending_thinking:
+        combined_thinking = "\n\n".join(pending_thinking)
+        pending_thinking.clear()
+        msg_uid = str(uuid.uuid4())
+        planner_pb = pb_text(3, combined_thinking) + pb_text(6, msg_uid) + pb_varint(12, 2) + pb_text(15, msg_uid)
+        idx = append_db_step(STEP_TYPE_PLANNER_RESPONSE, STEP_STATUS_DONE, planner_pb, step_ts=fallback_ts)
+        transcript_lines.append(
+            {
+                "step_index": idx,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": fallback_ts,
+                "content": "",
+                "thinking": combined_thinking,
+            }
+        )
+
     if not any(r[1] == STEP_TYPE_USER_INPUT for r in db_rows):
-        idx = append_db_step(STEP_TYPE_USER_INPUT, STEP_STATUS_DONE, pb_text(2, title))
+        idx = append_db_step(
+            STEP_TYPE_USER_INPUT,
+            STEP_STATUS_DONE,
+            make_user_payload(title),
+            step_ts=fallback_ts,
+        )
         last_user_step_idx = idx
         transcript_lines.insert(
             0,
@@ -530,6 +717,8 @@ def prepare_antigravity_migration_payload(
         trajectory_id=trajectory_id,
         target_cwd=target_cwd,
         has_explicit_cwd=has_explicit_cwd,
+        project_id=project_id,
+        traj_meta_pb=traj_meta_pb,
         started_at=fallback_ts,
         title=title,
         first_user_preview=(first_user_preview or title)[:400],
