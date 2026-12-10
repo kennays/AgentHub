@@ -8,11 +8,12 @@ import {
   FileJson,
   Folder,
   GitBranch,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import { hubApi } from "../../api/client";
 import type { SessionDetail } from "../../api/types";
-import { Button, LinkButton, VendorBadge } from "../../components/ui";
+import { Badge, Button, LinkButton, VendorBadge } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
 
 export function SessionHeader({
@@ -22,6 +23,7 @@ export function SessionHeader({
   showTools,
   onToggleTools,
   onOpenMigrate,
+  onPurgeSession,
 }: {
   session: SessionDetail;
   showThinking: boolean;
@@ -29,6 +31,7 @@ export function SessionHeader({
   showTools: boolean;
   onToggleTools: () => void;
   onOpenMigrate: () => void;
+  onPurgeSession?: () => void;
 }) {
   const { t, fmt, normalizeProjectLabel } = useI18n();
 
@@ -37,10 +40,19 @@ export function SessionHeader({
       <div className="ah-canvas-header-main">
         <div className="ah-canvas-title-row">
           <VendorBadge vendor={session.vendor} />
+          {session.is_source_deleted && <Badge tone="warning">{t.sessions.recycleBin.badge}</Badge>}
+          {!session.is_source_deleted && session.is_archived && (
+            <Badge tone="neutral">{t.sessions.recycleBin.archivedBadge}</Badge>
+          )}
           <span className="ah-canvas-title" title={session.title}>
             {session.title}
           </span>
         </div>
+        {session.is_source_deleted && (
+          <div style={{ fontSize: "var(--text-xs)", color: "var(--warning-text)", marginTop: 2 }}>
+            {t.sessions.recycleBin.banner}
+          </div>
+        )}
 
         <div className="ah-canvas-subtitle tabular-nums">
           <span className="ah-meta-chip">
@@ -132,6 +144,17 @@ export function SessionHeader({
         >
           {t.sessions.header.exportZip}
         </LinkButton>
+
+        {session.is_source_deleted && onPurgeSession && (
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<Trash2 size={12.5} />}
+            onClick={onPurgeSession}
+          >
+            {t.sessions.recycleBin.purgeBtn}
+          </Button>
+        )}
 
         <Button
           size="md"

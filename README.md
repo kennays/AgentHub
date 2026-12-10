@@ -177,7 +177,8 @@ AgentHub/
 └── frontend/                               # 独立前端工程 (React 19 + TypeScript + Vite)
     └── src/
         ├── api/                            # 解耦 API 客户端 (types.ts / client.ts / logger.ts)
-        ├── components/                     # 全局异常边界 (ErrorBoundary)、Markdown/KaTeX 渲染器等
-        ├── styles/                         # 深/浅双色主题变量与界面样式
-        └── views/                          # 会话、记忆、扩展、偏好、架构与日志诊断六大视图组件
+        ├── components/                     # 通用 UI 组件库、全局异常边界 (ErrorBoundary)、Markdown/KaTeX 渲染器
+        ├── features/                       # 按领域拆分的六大模块 (sessions / memories / extensions / preferences / system / logs / layout)
+        ├── i18n/                           # 多语言国际化文案与上下文 (I18nProvider)
+        └── theme/                          # 深/浅双色主题变量与样式体系
 ```

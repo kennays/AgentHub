@@ -70,6 +70,9 @@ export interface SessionSummary {
   extension_count: number;
   has_media: boolean;
   is_subagent: boolean;
+  is_archived?: boolean;
+  is_source_deleted?: boolean;
+  source_deleted_at?: string | null;
   parent_session_id?: string | null;
   source_path: string;
   storage_channel: string;
@@ -90,11 +93,20 @@ export interface SessionDetail extends SessionSummary {
 export interface OverviewStats {
   total_sessions: number;
   sessions_by_vendor: Record<string, number>;
+  recycle_bin_count?: number;
   projects: string[];
   memories_count: number;
   skills_count: number;
   plugins_count: number;
   mcp_count: number;
+}
+
+export interface PurgeStats {
+  ok: boolean;
+  purged_sessions: number;
+  reclaimed_media_assets: number;
+  reclaimed_media_bytes: number;
+  recycle_bin_count: number;
 }
 
 export interface MigrationRequest {

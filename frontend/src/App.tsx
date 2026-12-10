@@ -80,6 +80,7 @@ export function App() {
           <section className={`ah-view-panel ${tab !== "sessions" ? "is-hidden" : ""}`}>
             <SessionsView
               projects={overview?.projects || []}
+              recycleBinCount={overview?.recycle_bin_count || 0}
               refreshTrigger={refreshTrigger}
               onMigrated={() => {
                 loadOverview();

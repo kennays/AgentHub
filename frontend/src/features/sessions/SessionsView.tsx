@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Loader2, MessageSquare } from "lucide-react";
 import { hubApi } from "../../api/client";
 import type { SessionDetail, SessionSummary } from "../../api/types";
-import { EmptyState, useToast } from "../../components/ui";
+import { EmptyState, useConfirm, useToast } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
 import { MigrateModal } from "./MigrateModal";
 import { SessionHeader } from "./SessionHeader";
@@ -11,20 +11,24 @@ import { SessionTimeline } from "./SessionTimeline";
 
 export function SessionsView({
   projects,
+  recycleBinCount = 0,
   refreshTrigger,
   onMigrated,
 }: {
   projects: string[];
+  recycleBinCount?: number;
   refreshTrigger: number;
   onMigrated: () => void;
 }) {
   const { t, fmt } = useI18n();
   const toast = useToast();
+  const confirm = useConfirm();
 
   const [vendor, setVendor] = useState<string>("all");
   const [project, setProject] = useState<string>("");
   const [query, setQuery] = useState<string>("");
   const [includeSubagents, setIncludeSubagents] = useState<boolean>(false);
+  const [scope, setScope] = useState<"active" | "recycle_bin">("active");
 
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [selected, setSelected] = useState<SessionDetail | null>(null);
@@ -37,14 +41,62 @@ export function SessionsView({
   useEffect(() => {
     const timer = window.setTimeout(() => {
       hubApi
-        .listSessions({ vendor, project, q: query, include_subagents: includeSubagents })
-        .then(setSessions)
+        .listSessions({ vendor, project, q: query, include_subagents: includeSubagents, scope })
+        .then((rows) => {
+          setSessions(rows);
+          if (selected && !rows.some((r) => r.vendor === selected.vendor && r.id === selected.id)) {
+            setSelected(null);
+          }
+        })
         .catch((err: Error) =>
           toast.error(fmt(t.sessions.loadListFailed, { error: err.message })),
         );
     }, 150);
     return () => window.clearTimeout(timer);
-  }, [vendor, project, query, includeSubagents, refreshTrigger]);
+  }, [vendor, project, query, includeSubagents, scope, refreshTrigger]);
+
+  const handlePurgeCurrentSession = async () => {
+    if (!selected) return;
+    const ok = await confirm({
+      title: t.sessions.recycleBin.purgeConfirmTitle,
+      description: fmt(t.sessions.recycleBin.purgeConfirmDesc, { title: selected.title }),
+      confirmText: t.sessions.recycleBin.purgeBtn,
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const res = await hubApi.purgeSession(selected.vendor, selected.id);
+      toast.success(fmt(t.sessions.recycleBin.purgedToast, { media: res.reclaimed_media_assets }));
+      setSelected(null);
+      onMigrated();
+    } catch (e: unknown) {
+      toast.error((e as Error).message);
+    }
+  };
+
+  const handleEmptyRecycleBin = async () => {
+    const ok = await confirm({
+      title: t.sessions.recycleBin.emptyConfirmTitle,
+      description: t.sessions.recycleBin.emptyConfirmDesc,
+      confirmText: t.sessions.recycleBin.emptyBtn,
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const targetVendor = vendor !== "all" ? (vendor as "codex" | "claude" | "antigravity") : undefined;
+      const res = await hubApi.emptyRecycleBin(targetVendor);
+      toast.success(
+        fmt(t.sessions.recycleBin.emptiedToast, {
+          count: res.purged_sessions,
+          media: res.reclaimed_media_assets,
+        }),
+      );
+      setSelected(null);
+      onMigrated();
+    } catch (e: unknown) {
+      toast.error((e as Error).message);
+    }
+  };
 
   const handleSelectSession = async (s: SessionSummary) => {
     setLoadingDetail(true);
@@ -70,6 +122,10 @@ export function SessionsView({
         onQueryChange={setQuery}
         includeSubagents={includeSubagents}
         onIncludeSubagentsChange={setIncludeSubagents}
+        scope={scope}
+        onScopeChange={setScope}
+        recycleBinCount={recycleBinCount}
+        onEmptyRecycleBin={handleEmptyRecycleBin}
         sessions={sessions}
         selectedKey={selected ? `${selected.vendor}:${selected.id}` : null}
         onSelectSession={handleSelectSession}
@@ -100,6 +156,7 @@ export function SessionsView({
               showTools={showTools}
               onToggleTools={() => setShowTools((v) => !v)}
               onOpenMigrate={() => setMigOpen(true)}
+              onPurgeSession={handlePurgeCurrentSession}
             />
             <SessionTimeline
               events={selected.events}

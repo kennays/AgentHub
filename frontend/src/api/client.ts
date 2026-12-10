@@ -15,6 +15,7 @@ import type {
   MigrationResult,
   OverviewStats,
   PluginItem,
+  PurgeStats,
   SchemaDriftNotice,
   SessionDetail,
   SessionSummary,
@@ -54,27 +55,43 @@ export const hubApi = {
   getOverview: () => requestJson<OverviewStats>("/api/overview"),
 
   reindex: (vendor?: Vendor) =>
-    requestJson<{ ok: boolean; indexed: Record<string, number> }>(
-      `/api/reindex${vendor ? `?vendor=${vendor}` : ""}`,
-      { method: "POST" },
-    ),
+    requestJson<{
+      ok: boolean;
+      indexed: Record<string, number>;
+      moved_to_recycle_bin?: Record<string, number>;
+      recycle_bin_count?: number;
+    }>(`/api/reindex${vendor ? `?vendor=${vendor}` : ""}`, { method: "POST" }),
 
   listSessions: (params: {
     vendor?: string;
     project?: string;
     q?: string;
     include_subagents?: boolean;
+    scope?: "active" | "recycle_bin" | "all";
   }) => {
     const sp = new URLSearchParams();
     if (params.vendor && params.vendor !== "all") sp.set("vendor", params.vendor);
     if (params.project) sp.set("project", params.project);
     if (params.q) sp.set("q", params.q);
     if (params.include_subagents) sp.set("include_subagents", "true");
+    if (params.scope && params.scope !== "active") sp.set("scope", params.scope);
     return requestJson<SessionSummary[]>(`/api/sessions?${sp.toString()}`);
   },
 
   getSession: (vendor: Vendor, sessionId: string) =>
     requestJson<SessionDetail>(`/api/sessions/${vendor}/${encodeURIComponent(sessionId)}`),
+
+  purgeSession: (vendor: Vendor, sessionId: string) =>
+    requestJson<PurgeStats>(
+      `/api/sessions/${vendor}/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" },
+    ),
+
+  emptyRecycleBin: (vendor?: Vendor) =>
+    requestJson<PurgeStats>(
+      `/api/recycle-bin${vendor ? `?vendor=${vendor}` : ""}`,
+      { method: "DELETE" },
+    ),
 
   exportUrl: (vendor: Vendor, sessionId: string, fmt: "md" | "json" | "zip") =>
     `${API_BASE}/api/sessions/${vendor}/${encodeURIComponent(sessionId)}/export?fmt=${fmt}`,

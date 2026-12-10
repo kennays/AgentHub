@@ -1,6 +1,6 @@
-import { Brain, Folder, MessageSquare, Minimize2, Wrench } from "lucide-react";
+import { Brain, Folder, MessageSquare, Minimize2, Trash2, Wrench } from "lucide-react";
 import type { SessionSummary } from "../../api/types";
-import { SearchInput, SegmentedControl, Switch, VendorBadge } from "../../components/ui";
+import { Badge, Button, SearchInput, SegmentedControl, Switch, VendorBadge } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
 import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
 
@@ -14,6 +14,10 @@ export function SessionSidebar({
   onQueryChange,
   includeSubagents,
   onIncludeSubagentsChange,
+  scope,
+  onScopeChange,
+  recycleBinCount,
+  onEmptyRecycleBin,
   sessions,
   selectedKey,
   onSelectSession,
@@ -27,6 +31,10 @@ export function SessionSidebar({
   onQueryChange: (q: string) => void;
   includeSubagents: boolean;
   onIncludeSubagentsChange: (inc: boolean) => void;
+  scope: "active" | "recycle_bin";
+  onScopeChange: (s: "active" | "recycle_bin") => void;
+  recycleBinCount: number;
+  onEmptyRecycleBin: () => void;
   sessions: SessionSummary[];
   selectedKey: string | null;
   onSelectSession: (s: SessionSummary) => void;
@@ -76,6 +84,22 @@ export function SessionSidebar({
             label={t.sessions.includeSubagents}
           />
         </div>
+
+        <div style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: "space-between" }}>
+          <Button
+            size="sm"
+            variant={scope === "recycle_bin" ? "active-soft" : "secondary"}
+            icon={<Trash2 size={12} />}
+            onClick={() => onScopeChange(scope === "recycle_bin" ? "active" : "recycle_bin")}
+          >
+            {fmt(t.sessions.recycleBin.toggleBtn, { count: recycleBinCount })}
+          </Button>
+          {scope === "recycle_bin" && sessions.length > 0 && (
+            <Button size="sm" variant="danger" onClick={onEmptyRecycleBin}>
+              {t.sessions.recycleBin.emptyBtn}
+            </Button>
+          )}
+        </div>
       </div>
 
       <div className="ah-explorer-list tabular-nums">
@@ -89,9 +113,15 @@ export function SessionSidebar({
               onClick={() => onSelectSession(s)}
             >
               <div className="ah-list-item-top">
-                <VendorBadge vendor={s.vendor} short />
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                  <VendorBadge vendor={s.vendor} short />
+                  {s.is_source_deleted && <Badge tone="warning">{t.sessions.recycleBin.badge}</Badge>}
+                  {!s.is_source_deleted && s.is_archived && (
+                    <Badge tone="neutral">{t.sessions.recycleBin.archivedBadge}</Badge>
+                  )}
+                </div>
                 <span style={{ fontSize: 11, color: "var(--text-tertiary)" }}>
-                  {formatShortTime(s.updated_at)}
+                  {formatShortTime(s.source_deleted_at || s.updated_at)}
                 </span>
               </div>
 
@@ -146,7 +176,7 @@ export function SessionSidebar({
 
         {sessions.length === 0 && (
           <div style={{ padding: "28px 14px", textAlign: "center", fontSize: "var(--text-xs)", color: "var(--text-tertiary)" }}>
-            {t.sessions.emptyList}
+            {scope === "recycle_bin" ? t.sessions.recycleBin.emptyRecycleList : t.sessions.emptyList}
           </div>
         )}
       </div>
