@@ -110,6 +110,14 @@ class HubManager:
             lambda p: self.reindex_all([Vendor(p["vendor"])] if p.get("vendor") else None),
         )
         self.command_bus.register(
+            "session.purge",
+            lambda p: self.purge_session(Vendor(p["vendor"]), p["session_id"]),
+        )
+        self.command_bus.register(
+            "session.empty_recycle_bin",
+            lambda p: self.empty_recycle_bin(Vendor(p["vendor"]) if p.get("vendor") else None),
+        )
+        self.command_bus.register(
             "session.migrate",
             lambda p: self.migrate_session(MigrationRequest.model_validate(p)).model_dump(),
         )
@@ -170,6 +178,7 @@ class HubManager:
             },
             "path_mappings": self.db.list_path_mappings(),
             "media_store": self.db.media_store.get_stats(),
+            "recycle_bin_count": self.db.count_recycle_bin_sessions(),
             "recent_commands": self.command_bus.recent_audit_log()[:20],
             "logging": LOG_MANAGER.get_stats(),
         }
@@ -193,30 +202,36 @@ class HubManager:
     def reindex_all(self, vendors: list[Vendor] | None = None) -> dict[str, int]:
         t0 = time.perf_counter()
         counts: dict[str, int] = {}
+        recycled_counts: dict[str, int] = {}
         targets = vendors or self.registry.vendors()
         for v in targets:
             vt0 = time.perf_counter()
             bundle = self.registry.get(v)
             full_sessions = bundle.reader.load_all_sessions()
+            live_ids: set[str] = set()
             for full in full_sessions:
+                live_ids.add(full.id)
                 self.db.upsert_session(full)
+            moved_to_recycle = self.db.reconcile_vendor_sessions(v, live_ids)
             counts[v.value] = len(full_sessions)
+            recycled_counts[v.value] = moved_to_recycle
             log_event(
                 self._logger,
                 logging.INFO,
-                f"完成 {v.value} 本地会话扫描，共索引 {len(full_sessions)} 条会话",
+                f"完成 {v.value} 本地会话扫描，共索引 {len(full_sessions)} 条活跃会话（移入回收站 {moved_to_recycle} 条）",
                 event="index.vendor_completed",
                 vendor=v.value,
                 duration_ms=(time.perf_counter() - vt0) * 1000.0,
-                context={"indexed_count": len(full_sessions)},
+                context={"indexed_count": len(full_sessions), "moved_to_recycle_bin": moved_to_recycle},
             )
+        self.last_recycled_counts = recycled_counts
         log_event(
             self._logger,
             logging.INFO,
-            f"全量会话扫描完成: {counts}",
+            f"全量会话扫描与源端对账完成: active={counts}, moved_to_recycle_bin={recycled_counts}",
             event="index.all_completed",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
-            context={"counts": counts},
+            context={"counts": counts, "moved_to_recycle_bin": recycled_counts},
         )
         return counts
 
@@ -227,12 +242,14 @@ class HubManager:
         project: str | None = None,
         search: str | None = None,
         include_subagents: bool = False,
+        scope: str = "active",
     ) -> list[IRSessionSummary]:
         return self.db.query_sessions(
             vendor=vendor,
             project=project,
             search=search,
             include_subagents=include_subagents,
+            scope=scope,
         )
 
     def get_session(self, vendor: Vendor, session_id: str, *, refresh: bool = False) -> IRSession | None:
@@ -243,7 +260,33 @@ class HubManager:
         fresh = self.registry.get(vendor).reader.load_session(session_id)
         if fresh:
             self.db.upsert_session(fresh)
-        return fresh
+            return fresh
+        # Fallback to local Recycle Bin snapshot if source file was deleted in vendor client!
+        return self.db.get_cached_session(vendor, session_id)
+
+    def purge_session(self, vendor: Vendor, session_id: str) -> dict[str, int]:
+        stats = self.db.purge_session(vendor, session_id)
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"彻底删除会话快照: {vendor.value}:{session_id[:12]} (回收无引用图片 {stats['reclaimed_media_assets']} 张)",
+            event="session.purged",
+            vendor=vendor.value,
+            context={"session_id": session_id, **stats},
+        )
+        return stats
+
+    def empty_recycle_bin(self, vendor: Vendor | None = None) -> dict[str, int]:
+        stats = self.db.empty_recycle_bin(vendor=vendor)
+        log_event(
+            self._logger,
+            logging.INFO,
+            f"清空会话回收站: 彻底移除 {stats['purged_sessions']} 条已删快照，回收无引用图片 {stats['reclaimed_media_assets']} 张",
+            event="session.recycle_bin_emptied",
+            vendor=vendor.value if vendor else "",
+            context=stats,
+        )
+        return stats
 
     # =====================================================================
     # Pillar 2: Strictly Cross-Vendor Context Migration

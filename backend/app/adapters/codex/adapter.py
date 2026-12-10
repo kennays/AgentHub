@@ -54,6 +54,10 @@ class CodexAdapter(ComposedAgentAdapter):
         all_ids = set(jsonl_map.keys()) | sqlite_ids
         out: list[IRSession] = []
         for tid in sorted(all_ids):
+            tmeta = catalog.get(tid, {})
+            # Skip ghost entries flagged as missing_candidate by Codex Desktop when neither rollout JSONL nor state_5 row exists
+            if tmeta.get("missing_candidate") and tid not in jsonl_map and not tmeta.get("in_state_db"):
+                continue
             try:
                 sess = self._load_one(tid, catalog=catalog, jsonl_map=jsonl_map, sqlite_ids=sqlite_ids)
                 if sess and sess.event_count > 0:

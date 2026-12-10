@@ -66,7 +66,10 @@ class CodexDesktopSurface(BaseSessionSurface):
                     )
                     want = [
                         c
-                        for c in ("id", "rollout_path", "created_at", "updated_at", "source", "model_provider", "cwd", "title", "name")
+                        for c in (
+                            "id", "rollout_path", "created_at", "updated_at",
+                            "source", "model_provider", "cwd", "title", "name", "archived",
+                        )
                         if c in cols
                     ]
                     rows = conn.execute(f"SELECT {', '.join(want)} FROM threads").fetchall()
@@ -76,6 +79,9 @@ class CodexDesktopSurface(BaseSessionSurface):
                         if not tid:
                             continue
                         entry = catalog.setdefault(tid, {})
+                        entry["in_state_db"] = True
+                        if row_map.get("archived"):
+                            entry["is_archived"] = True
                         disp = row_map.get("name") or row_map.get("title")
                         if disp and not entry.get("title"):
                             entry["title"] = str(disp).strip()
@@ -94,7 +100,7 @@ class CodexDesktopSurface(BaseSessionSurface):
             try:
                 with readonly_sqlite_conn(codex_db) as conn:
                     rows = conn.execute(
-                        "SELECT thread_id, display_title, source_created_at, source_updated_at, cwd, source_kind, git_branch "
+                        "SELECT thread_id, display_title, source_created_at, source_updated_at, cwd, source_kind, git_branch, missing_candidate "
                         "FROM local_thread_catalog WHERE source_kind != 'chatgpt'"
                     ).fetchall()
                     for r in rows:
@@ -102,6 +108,8 @@ class CodexDesktopSurface(BaseSessionSurface):
                         if not tid:
                             continue
                         entry = catalog.setdefault(tid, {})
+                        if r["missing_candidate"]:
+                            entry["missing_candidate"] = True
                         if r["display_title"] and not entry.get("title"):
                             entry["title"] = str(r["display_title"]).strip()
                         if r["cwd"] and not entry.get("cwd"):

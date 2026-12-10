@@ -598,6 +598,7 @@ def assemble_codex_ir_session(
         compaction_count=sum(1 for e in events if e.kind == EventKind.COMPACTION),
         extension_count=sum(1 for e in events if e.kind == EventKind.EXTENSION),
         has_media=any(bool(e.media) for e in events),
+        is_archived=bool(meta.get("is_archived")),
         source_path=source_path,
         storage_channel=storage_channel,
         snippet=(first_user[:160] if first_user else title),

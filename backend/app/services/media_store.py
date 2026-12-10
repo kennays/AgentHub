@@ -297,6 +297,22 @@ class MediaAssetStore:
             session.has_media = True
         return session
 
+    def delete_asset_file(self, asset_id: str) -> int:
+        """Delete physical binary file for an unreferenced `asset_id` and return reclaimed byte count."""
+        fpath = self.find_asset_file(asset_id)
+        if fpath is None:
+            return 0
+        reclaimed = 0
+        try:
+            reclaimed = fpath.stat().st_size
+            fpath.unlink()
+            parent = fpath.parent
+            if parent != self.media_root and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError:
+            pass
+        return reclaimed
+
     def get_stats(self) -> dict[str, Any]:
         total_files = 0
         total_bytes = 0

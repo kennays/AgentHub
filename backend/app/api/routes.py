@@ -87,6 +87,7 @@ def create_api_router(hub: HubManager) -> APIRouter:
         return {
             "total_sessions": len(all_sessions),
             "sessions_by_vendor": by_vendor,
+            "recycle_bin_count": hub.db.count_recycle_bin_sessions(),
             "projects": sorted(projects),
             "memories_count": len(hub.list_all_memories()),
             "skills_count": len(hub.list_all_skills()),
@@ -97,7 +98,12 @@ def create_api_router(hub: HubManager) -> APIRouter:
     @router.post("/reindex")
     def trigger_reindex(vendor: Vendor | None = None) -> dict[str, Any]:
         counts = hub.reindex_all([vendor] if vendor else None)
-        return {"ok": True, "indexed": counts}
+        return {
+            "ok": True,
+            "indexed": counts,
+            "moved_to_recycle_bin": getattr(hub, "last_recycled_counts", {}),
+            "recycle_bin_count": hub.db.count_recycle_bin_sessions(),
+        }
 
     # -----------------------------------------------------------------
     # Pillar 1: Sessions & Search
@@ -108,12 +114,14 @@ def create_api_router(hub: HubManager) -> APIRouter:
         project: str | None = Query(default=None),
         q: str | None = Query(default=None),
         include_subagents: bool = Query(default=False),
+        scope: str = Query(default="active", pattern="^(active|recycle_bin|all)$"),
     ) -> list[dict[str, Any]]:
         results = hub.search_sessions(
             vendor=vendor,
             project=project,
             search=q,
             include_subagents=include_subagents,
+            scope=scope,
         )
         return [r.model_dump() for r in results]
 
@@ -123,6 +131,26 @@ def create_api_router(hub: HubManager) -> APIRouter:
         if not sess:
             raise HTTPException(status_code=404, detail="Session not found")
         return sess.model_dump()
+
+    @router.delete("/sessions/{vendor}/{session_id}")
+    def purge_session_snapshot(vendor: Vendor, session_id: str) -> dict[str, Any]:
+        stats = hub.purge_session(vendor, session_id)
+        if stats["purged_sessions"] == 0:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {
+            "ok": True,
+            **stats,
+            "recycle_bin_count": hub.db.count_recycle_bin_sessions(),
+        }
+
+    @router.delete("/recycle-bin")
+    def empty_recycle_bin(vendor: Vendor | None = None) -> dict[str, Any]:
+        stats = hub.empty_recycle_bin(vendor)
+        return {
+            "ok": True,
+            **stats,
+            "recycle_bin_count": hub.db.count_recycle_bin_sessions(),
+        }
 
     @router.get("/media/{asset_id}")
     def serve_media_asset(asset_id: str) -> FileResponse:

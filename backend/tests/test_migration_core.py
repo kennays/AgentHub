@@ -748,3 +748,153 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
     assert re_cli is not None and re_cli.has_media is True
     assert any(e.kind == EventKind.TOOL_RESULT and e.media for e in re_cli.events)
     assert any(e.kind == EventKind.MESSAGE and e.role == Role.ASSISTANT and e.media for e in re_cli.events)
+
+
+def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_path: Path) -> None:
+    """Verify:
+    1. Deleting a session in the source vendor platform moves it to Recycle Bin (`scope='recycle_bin'`)
+       on reindex and hides it from the active list (`scope='active'`).
+    2. Multi-device / Cloud Sync guard: sessions originating from another `device_id` are NEVER marked
+       `source_deleted` when scanning this PC's local vendor folders.
+    3. Recycle Bin sessions can still be viewed and cross-vendor migrated to rescue accidental deletions.
+    4. Purging / emptying Recycle Bin writes a cloud-sync `tombstone=1` and garbage-collects ONLY
+       unreferenced CAS images while preserving shared images referenced by active sessions.
+    """
+    import base64
+    from fastapi.testclient import TestClient
+    from app.models.ir import MediaBlock
+    from app.services.hub_manager import HubManager
+
+    png_unique = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    )
+    png_shared = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC"
+    )
+    b64_unique = base64.b64encode(png_unique).decode("ascii")
+    b64_shared = base64.b64encode(png_shared).decode("ascii")
+
+    claude_home = tmp_path / "claude_src"
+    proj_dir = claude_home / "projects" / "D--LifecycleProj"
+    proj_dir.mkdir(parents=True)
+    codex_home = tmp_path / "codex_src"
+    codex_home.mkdir(parents=True)
+    agy_gem = tmp_path / "agy_src"
+    (agy_gem / "antigravity").mkdir(parents=True)
+
+    def write_claude_file(sid: str, title: str, b64_list: list[str]) -> Path:
+        f = proj_dir / f"{sid}.jsonl"
+        content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": b}} for b in b64_list]
+        content.append({"type": "text", "text": title})
+        rec = {
+            "type": "user",
+            "uuid": f"u_{sid}",
+            "parentUuid": None,
+            "sessionId": sid,
+            "cwd": "D:/LifecycleProj",
+            "timestamp": "2026-12-10T10:00:00Z",
+            "message": {"role": "user", "content": content},
+        }
+        f.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+        return f
+
+    f_keep = write_claude_file("11111111-0000-4000-8000-000000000001", "Session Keep Active", [b64_shared])
+    f_del = write_claude_file("22222222-0000-4000-8000-000000000002", "Session To Delete In Claude", [b64_unique, b64_shared])
+    assert f_keep.is_file() and f_del.is_file()
+
+    db_path = tmp_path / "data" / "hub_lifecycle.sqlite"
+    hub = HubManager(
+        db_path,
+        claude_adapter=ClaudeCodeAdapter(claude_home=claude_home),
+        codex_adapter=CodexAdapter(codex_home=codex_home),
+        antigravity_adapter=AntigravityAdapter(gemini_home=agy_gem),
+    )
+
+    # Also seed a cloud-synced remote-device Claude session (not on this PC's disk!)
+    remote_sess = IRSession(
+        id="33333333-0000-4000-8000-000000000003",
+        vendor=Vendor.CLAUDE,
+        title="Synced From Remote MacBook",
+        device_id="macos-macbook-pro-remote99",
+        created_at="2026-12-10T10:01:00Z",
+        updated_at="2026-12-10T10:01:00Z",
+        events=[IREvent(kind=EventKind.MESSAGE, role=Role.USER, text="Remote laptop context")],
+    )
+    hub.db.upsert_session(remote_sess)
+    hub.reindex_all()
+
+    active_before = {s.id for s in hub.search_sessions(scope="active")}
+    assert active_before == {
+        "11111111-0000-4000-8000-000000000001",
+        "22222222-0000-4000-8000-000000000002",
+        "33333333-0000-4000-8000-000000000003",
+    }
+    assert hub.db.media_store.get_stats()["asset_count"] == 2
+
+    # User deletes `f_del` inside Claude Code client, then triggers Reindex in AgentHub!
+    f_del.unlink()
+    hub.reindex_all([Vendor.CLAUDE])
+
+    active_after = {s.id for s in hub.search_sessions(scope="active")}
+    recycle_after = hub.search_sessions(scope="recycle_bin")
+    # Local deleted session vanished from active list; remote MacBook session stayed active!
+    assert active_after == {
+        "11111111-0000-4000-8000-000000000001",
+        "33333333-0000-4000-8000-000000000003",
+    }
+    assert [s.id for s in recycle_after] == ["22222222-0000-4000-8000-000000000002"]
+    assert recycle_after[0].is_source_deleted is True
+
+    # Rescue migration: migrate the deleted session out of Recycle Bin into Codex!
+    rescued = hub.migrate_session(
+        MigrationRequest(
+            source_vendor=Vendor.CLAUDE,
+            source_session_id="22222222-0000-4000-8000-000000000002",
+            target_vendor=Vendor.CODEX,
+            target_cwd=str(tmp_path),
+        ),
+        target_home_override=tmp_path / "rescued_codex",
+    )
+    assert rescued.events_migrated > 0 and rescued.media_migrated == 2
+
+    # Now empty Recycle Bin via FastAPI router and verify reference-counted Media GC + Tombstone!
+    from app.api.routes import create_api_router
+    from fastapi import FastAPI
+
+    test_api = FastAPI()
+    test_api.include_router(create_api_router(hub))
+    client = TestClient(test_api)
+
+    ov1 = client.get("/api/overview").json()
+    assert ov1["recycle_bin_count"] == 1
+
+    del_resp = client.delete("/api/recycle-bin")
+    assert del_resp.status_code == 200
+    del_data = del_resp.json()
+    assert del_data["purged_sessions"] == 1
+    # Only `png_unique` had 0 remaining references; `png_shared` is still used by Session Keep Active!
+    assert del_data["reclaimed_media_assets"] == 1
+    assert hub.db.media_store.get_stats()["asset_count"] == 1
+    assert hub.search_sessions(scope="recycle_bin") == []
+
+    # Verify cloud-sync tombstone row remains with cleared payload
+    raw_c = sqlite3.connect(str(db_path))
+    tomb = raw_c.execute(
+        "SELECT tombstone, full_json, sync_revision FROM sessions WHERE key='claude:22222222-0000-4000-8000-000000000002'"
+    ).fetchone()
+    raw_c.close()
+    assert tomb is not None and tomb[0] == 1 and tomb[1] is None and tomb[2] >= 2
+
+    # Verify opening a legacy SQLite DB (created before `source_deleted` existed) upgrades cleanly
+    legacy_db = tmp_path / "legacy_v1.sqlite"
+    lc = sqlite3.connect(str(legacy_db))
+    lc.execute(
+        "CREATE TABLE sessions (key TEXT PRIMARY KEY, id TEXT, vendor TEXT, title TEXT, updated_at TEXT, summary_json TEXT)"
+    )
+    lc.execute("CREATE TABLE migration_history (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT)")
+    lc.commit()
+    lc.close()
+    from app.db.hub_db import HubDatabase
+
+    upgraded = HubDatabase(legacy_db)
+    assert upgraded.count_recycle_bin_sessions() == 0

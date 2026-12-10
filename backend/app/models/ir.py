@@ -104,6 +104,9 @@ class IRSessionSummary(FlexibleIRModel):
     extension_count: int = 0
     has_media: bool = False
     is_subagent: bool = False
+    is_archived: bool = False
+    is_source_deleted: bool = False
+    source_deleted_at: str | None = None
     parent_session_id: str | None = None
     source_path: str = ""
     storage_channel: str = ""
