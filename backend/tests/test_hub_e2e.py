@@ -440,3 +440,27 @@ def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> N
     hist_obj = json.loads(hist_lines[0])
     assert hist_obj["sessionId"] == mig_claude.target_session_id
     assert hist_obj["display"] == "[Antigravity→Claude] History Index Check"
+
+
+def test_forked_cli_and_desktop_surface_layer_separation(tmp_path: Path) -> None:
+    """Ensure every vendor adapter strictly separates CLI surface, Desktop surface, and ConfigStore classes."""
+    from app.adapters.base import (
+        BaseSessionSurface,
+        BaseVendorConfigStore,
+        ComposedAgentAdapter,
+        SurfaceKind,
+    )
+
+    hub = HubManager(tmp_path / "layered.sqlite")
+    for v in (Vendor.CODEX, Vendor.CLAUDE, Vendor.ANTIGRAVITY):
+        bundle = hub.registry.get(v)
+        adapter = bundle.reader
+        assert isinstance(adapter, ComposedAgentAdapter)
+        assert isinstance(bundle.cli_surface, BaseSessionSurface)
+        assert isinstance(bundle.desktop_surface, BaseSessionSurface)
+        assert isinstance(bundle.memories, BaseVendorConfigStore)
+        assert bundle.cli_surface.surface == SurfaceKind.CLI
+        assert bundle.desktop_surface.surface == SurfaceKind.DESKTOP
+        assert type(bundle.cli_surface) is not type(bundle.desktop_surface)
+        assert type(bundle.cli_surface) is not type(adapter)
+        assert type(bundle.desktop_surface) is not type(adapter)

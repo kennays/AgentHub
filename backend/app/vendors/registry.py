@@ -68,7 +68,7 @@ class PreferenceCapability(Protocol):
 
 
 class VendorPluginBundle:
-    """Composable vendor bundle allowing any single capability to be swapped on vendor upgrade."""
+    """Composable vendor bundle allowing any single capability or CLI/Desktop surface to be swapped."""
 
     def __init__(
         self,
@@ -79,6 +79,8 @@ class VendorPluginBundle:
         memories: MemoryCapability,
         extensions: ExtensionCapability,
         preferences: PreferenceCapability,
+        cli_surface: Any | None = None,
+        desktop_surface: Any | None = None,
     ) -> None:
         self.vendor = vendor
         self.reader = reader
@@ -86,16 +88,21 @@ class VendorPluginBundle:
         self.memories = memories
         self.extensions = extensions
         self.preferences = preferences
+        self.cli_surface = cli_surface
+        self.desktop_surface = desktop_surface
 
     @classmethod
     def from_unified_adapter(cls, adapter: Any) -> "VendorPluginBundle":
+        cfg_store = getattr(adapter, "config_store", adapter)
         return cls(
             adapter.vendor,
             reader=adapter,
             writer=adapter,
-            memories=adapter,
-            extensions=adapter,
-            preferences=adapter,
+            memories=cfg_store,
+            extensions=cfg_store,
+            preferences=cfg_store,
+            cli_surface=getattr(adapter, "cli_surface", None),
+            desktop_surface=getattr(adapter, "desktop_surface", None),
         )
 
 

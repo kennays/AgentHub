@@ -1,0 +1,100 @@
+"""Codex CLI surface driver (isolated from Codex Desktop SQLite databases).
+
+Owns ~/.codex/sessions/**/*.jsonl, ~/.codex/archived_sessions/**/*.jsonl,
+and ~/.codex/session_index.jsonl for `codex resume` CLI discovery and persistence.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from app.adapters.base import BaseSessionSurface, SurfaceKind
+from app.adapters.codex.core import (
+    ROLLOUT_UUID_RE,
+    PreparedCodexMigration,
+    parse_rollout_jsonl,
+)
+from app.adapters.common import atomic_write_bytes, iter_jsonl_safe, valid_rfc3339
+from app.models.ir import Vendor
+
+
+class CodexCliSurface(BaseSessionSurface):
+    """Codex CLI storage layer (`sessions/*.jsonl` + `session_index.jsonl`)."""
+
+    vendor = Vendor.CODEX
+    surface = SurfaceKind.CLI
+
+    def __init__(self, home: Path) -> None:
+        self.home = home
+
+    def read_index_catalog(self) -> dict[str, dict[str, Any]]:
+        """Read thread titles and timestamps from CLI session_index.jsonl."""
+        catalog: dict[str, dict[str, Any]] = {}
+        sidx_path = self.home / "session_index.jsonl"
+        for _, obj in iter_jsonl_safe(sidx_path):
+            tid = obj.get("id")
+            if isinstance(tid, str) and tid:
+                entry = catalog.setdefault(tid, {})
+                if isinstance(obj.get("thread_name"), str) and obj["thread_name"].strip():
+                    entry["title"] = obj["thread_name"].strip()
+                if isinstance(obj.get("updated_at"), str):
+                    entry["updated_at"] = valid_rfc3339(obj["updated_at"])
+        return catalog
+
+    def discover_rollout_files(self) -> dict[str, list[Path]]:
+        """Map thread_id -> list of rollout JSONL files sorted oldest to newest."""
+        mapping: dict[str, list[Path]] = {}
+        for sub in ("sessions", "archived_sessions"):
+            root = self.home / sub
+            if not root.is_dir():
+                continue
+            for f in sorted(root.rglob("*.jsonl")):
+                if not f.is_file() or f.name.endswith(".dropped.jsonl"):
+                    continue
+                tid: str | None = None
+                for _, first_obj in iter_jsonl_safe(f):
+                    if first_obj.get("type") == "session_meta":
+                        pl = first_obj.get("payload") or {}
+                        tid = pl.get("session_id") or pl.get("id")
+                    break
+                if not tid:
+                    uuids = ROLLOUT_UUID_RE.findall(f.stem)
+                    if uuids:
+                        tid = uuids[0]
+                if tid:
+                    mapping.setdefault(tid, []).append(f)
+        for files in mapping.values():
+            files.sort(key=lambda p: p.stat().st_mtime)
+        return mapping
+
+    def parse_rollout(self, path: Path) -> dict[str, Any]:
+        return parse_rollout_jsonl(path)
+
+    def write_rollout_and_index(self, target_home: Path, prepared: PreparedCodexMigration) -> Path:
+        """Persist rollout JSONL file and register into session_index.jsonl for CLI `codex resume`."""
+        dt_local = datetime.now()
+        fname = f"rollout-{dt_local.strftime('%Y-%m-%dT%H-%M-%S')}-{prepared.target_id}.jsonl"
+        out_path = (
+            target_home
+            / "sessions"
+            / dt_local.strftime("%Y")
+            / dt_local.strftime("%m")
+            / dt_local.strftime("%d")
+            / fname
+        )
+        atomic_write_bytes(out_path, prepared.jsonl_bytes)
+
+        sidx_path = target_home / "session_index.jsonl"
+        idx_entry = (
+            json.dumps(
+                {"id": prepared.target_id, "thread_name": prepared.title, "updated_at": prepared.now_iso},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        with open(sidx_path, "a", encoding="utf-8") as fp:
+            fp.write(idx_entry)
+        return out_path
