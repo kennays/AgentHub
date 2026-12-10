@@ -271,13 +271,14 @@ def media_from_data_or_url(url_value: Any) -> MediaBlock | None:
 def media_from_local_file(file_path: Path) -> MediaBlock:
     """Construct lightweight MediaBlock pointer to a local file without base64 bloat.
 
-    Binary deduplication into `data/media/<sha256>` is handled by `MediaAssetStore`, and
-    base64 encoding is performed strictly on-the-fly during target export when needed.
+    Marks `extra_fields={"missing_on_disk": True}` if the source client's temporary file
+    (e.g. `C:\\Temp\\codex-clipboard-*.png`) was already purged by OS temp cleanup.
     """
     mime, _ = mimetypes.guess_type(str(file_path))
     mtype = mime or "image/png"
     size_b = 0
-    if file_path.is_file():
+    exists = file_path.is_file()
+    if exists:
         try:
             size_b = file_path.stat().st_size
         except OSError:
@@ -288,6 +289,7 @@ def media_from_local_file(file_path: Path) -> MediaBlock:
         data_url=None,
         local_path=str(file_path),
         filename=file_path.name,
+        extra_fields={} if exists else {"missing_on_disk": True},
     )
 
 

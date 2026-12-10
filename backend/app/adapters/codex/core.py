@@ -155,6 +155,12 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                 created_at = created_at or valid_rfc3339(pl.get("timestamp"))
 
     events: list[IREvent] = []
+    # Rescue buffer for paginated rollouts where `C:\Temp\codex-clipboard-*.png` was deleted by OS
+    # temp cleanup, while the adjacent `response_item` wire message still holds the inline `data:image/...`!
+    wire_image_by_path: dict[str, str] = {}
+    recent_wire_images: deque[str] = deque(maxlen=16)
+    _wire_img_path_re = re.compile(r'<image\b[^>]*\bpath="([^"]+)"')
+
     for idx, val in records:
         rtype = val.get("type")
         ts = valid_rfc3339(val.get("timestamp"))
@@ -209,7 +215,20 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                             if bt == "text" and isinstance(blk.get("text"), str):
                                 tparts.append(blk["text"])
                             elif bt in ("local_image", "localImage") and isinstance(blk.get("path"), str):
-                                mb = media_from_data_or_url(blk["path"])
+                                raw_lp = blk["path"]
+                                lp_obj = Path(raw_lp)
+                                if lp_obj.is_file():
+                                    mb = media_from_data_or_url(raw_lp)
+                                else:
+                                    rescued_url = wire_image_by_path.pop(raw_lp.lower(), None) or (
+                                        recent_wire_images.popleft() if recent_wire_images else None
+                                    )
+                                    if rescued_url:
+                                        mb = media_from_data_or_url(rescued_url)
+                                        if mb:
+                                            mb.filename = lp_obj.name
+                                    else:
+                                        mb = media_from_data_or_url(raw_lp)
                                 if mb:
                                     mlist.append(mb)
                             elif bt == "image":
@@ -251,13 +270,25 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                 role = Role.ASSISTANT if rname == "assistant" else Role.USER
                 tparts = []
                 mlist = []
+                last_seen_wire_img_path: str | None = None
                 for blk in pl.get("content") or []:
                     if isinstance(blk, dict):
                         bt = blk.get("type")
                         if bt in ("input_text", "output_text", "text") and isinstance(blk.get("text"), str):
                             tparts.append(blk["text"])
+                            if role == Role.USER and "<image" in blk["text"]:
+                                pm = _wire_img_path_re.search(blk["text"])
+                                if pm:
+                                    last_seen_wire_img_path = pm.group(1).strip().lower()
                         elif bt in ("input_image", "image"):
-                            mb = media_from_data_or_url(blk.get("image_url") or blk.get("url"))
+                            raw_iu = blk.get("image_url") or blk.get("url")
+                            if role == Role.USER and isinstance(raw_iu, str) and raw_iu.startswith("data:"):
+                                if last_seen_wire_img_path:
+                                    wire_image_by_path[last_seen_wire_img_path] = raw_iu
+                                    last_seen_wire_img_path = None
+                                else:
+                                    recent_wire_images.append(raw_iu)
+                            mb = media_from_data_or_url(raw_iu)
                             if mb:
                                 mlist.append(mb)
                 txt = "\n".join(p for p in tparts if p).strip()
@@ -990,7 +1021,14 @@ def prepare_codex_migration_payload(
                         u_content_wire.append({"type": "input_image", "image_url": u})
                         media_migrated += 1
                     else:
-                        warnings.append(f"跳过无法编码的附件: {mb.filename or mb.local_path or 'unknown'}")
+                        fname = mb.filename or mb.local_path or "unknown"
+                        w_msg = (
+                            f"源会话临时图片早已被系统清理，已跳过原图搬运: {fname}"
+                            if mb.extra_fields.get("missing_on_disk")
+                            else f"跳过无法编码的附件: {fname}"
+                        )
+                        if w_msg not in warnings:
+                            warnings.append(w_msg)
                 if ev.text and not (ev.text == "[Image]" and u_content_sqlite_item):
                     if not first_user_text:
                         first_user_text = ev.text.strip()

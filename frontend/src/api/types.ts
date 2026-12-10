@@ -24,6 +24,7 @@ export interface MediaBlock {
   remote_url?: string | null;
   local_path?: string | null;
   filename?: string | null;
+  extra_fields?: Record<string, unknown>;
 }
 
 export interface IREvent {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import tempfile
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -19,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import create_api_router
 from app.core.logging_system import (
+    _is_running_under_pytest,
     bind_trace_id,
     generate_trace_id,
     get_logger,
@@ -38,6 +40,8 @@ _http_logger = get_logger("api.http")
 def _resolve_default_data_dir() -> Path:
     raw = os.environ.get("AGENTHUB_DATA_DIR", "").strip()
     if not raw:
+        if _is_running_under_pytest():
+            return Path(tempfile.gettempdir()) / "agenthub_pytest_data"
         return DATA_DIR
     p = Path(raw).expanduser()
     return p if p.is_absolute() else (PROJECT_ROOT / p)
@@ -46,8 +50,19 @@ def _resolve_default_data_dir() -> Path:
 def _default_auto_index() -> bool:
     raw = os.environ.get("AGENTHUB_AUTO_INDEX_ON_STARTUP", "").strip().lower()
     if not raw:
-        return True
+        return not _is_running_under_pytest()
     return raw not in ("0", "false", "no", "off")
+
+
+def _slow_request_threshold_ms(method: str, path: str) -> float:
+    """Return per-route latency warning budget (ms) so heavy batch scans are not misclassified as warnings."""
+    if path in ("/api/reindex", "/api/command"):
+        return 120_000.0
+    if path == "/api/migrate" or path.endswith("/export"):
+        return 30_000.0
+    if method == "GET" and path.startswith("/api/sessions/"):
+        return 10_000.0
+    return 3_000.0
 
 
 def create_app(
@@ -130,14 +145,27 @@ def create_app(
             status_code = response.status_code
 
             if not is_static:
+                slow_budget_ms = _slow_request_threshold_ms(request.method, path)
+                is_slow = elapsed_ms >= slow_budget_ms
                 if status_code >= 500:
                     lvl = logging.ERROR
-                elif status_code >= 400 or elapsed_ms >= 1200.0:
+                elif status_code >= 400 or is_slow:
                     lvl = logging.WARNING
                 elif is_log_poll:
                     lvl = logging.DEBUG
                 else:
                     lvl = logging.INFO
+
+                req_ctx: dict[str, object] = {
+                    "method": request.method,
+                    "path": path,
+                    "status": status_code,
+                }
+                if request.url.query:
+                    req_ctx["query"] = str(request.url.query)
+                if is_slow and status_code < 400:
+                    req_ctx["slow_request"] = True
+                    req_ctx["slow_threshold_ms"] = slow_budget_ms
 
                 log_event(
                     _http_logger,
@@ -145,12 +173,7 @@ def create_app(
                     f"{request.method} {path} -> {status_code}",
                     event="http.request",
                     duration_ms=elapsed_ms,
-                    context={
-                        "method": request.method,
-                        "path": path,
-                        "status": status_code,
-                        **({"query": str(request.url.query)} if request.url.query else {}),
-                    },
+                    context=req_ctx,
                 )
             return response
 
@@ -177,7 +200,21 @@ def create_app(
     return app
 
 
-app = create_app()
+_default_app: FastAPI | None = None
+
+
+def get_default_app() -> FastAPI:
+    """Lazily build the default FastAPI application so importing `app.main` in tests has zero side effects."""
+    global _default_app
+    if _default_app is None:
+        _default_app = create_app()
+    return _default_app
+
+
+def __getattr__(name: str) -> FastAPI:
+    if name == "app":
+        return get_default_app()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def main() -> None:
@@ -185,7 +222,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    uvicorn.run(get_default_app(), host=args.host, port=args.port, log_level="info")
 
 
 if __name__ == "__main__":

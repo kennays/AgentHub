@@ -492,7 +492,14 @@ def prepare_antigravity_migration_payload(
                     saved_media_paths.append(str(saved.resolve()))
                     media_migrated += 1
                 else:
-                    warnings.append(f"跳过无法落盘的图片附件: {mb.filename or 'image'}")
+                    fname = mb.filename or "image"
+                    w_msg = (
+                        f"源会话临时图片早已被系统清理，已跳过原图搬运: {fname}"
+                        if mb.extra_fields.get("missing_on_disk")
+                        else f"跳过无法落盘的图片附件: {fname}"
+                    )
+                    if w_msg not in warnings:
+                        warnings.append(w_msg)
 
             user_body = "" if (ev.text == "[Image]" and saved_media_paths) else (ev.text or "")
             if user_body.strip():

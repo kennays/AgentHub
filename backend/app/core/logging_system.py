@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -96,9 +97,19 @@ def _env_int(name: str, default: int, *, minimum: int = 1, maximum: int = 200) -
         return default
 
 
+def _is_running_under_pytest() -> bool:
+    return (
+        bool(os.environ.get("PYTEST_CURRENT_TEST"))
+        or ("pytest" in sys.modules)
+        or ("_pytest" in sys.modules)
+    )
+
+
 def _resolve_env_log_dir() -> Path:
     env_dir = os.environ.get("AGENTHUB_LOG_DIR", "").strip()
     if not env_dir:
+        if _is_running_under_pytest():
+            return Path(tempfile.gettempdir()) / "agenthub_pytest_logs"
         return DEFAULT_LOG_DIR
     p = Path(env_dir).expanduser()
     return p if p.is_absolute() else (PROJECT_ROOT / p)
@@ -384,6 +395,18 @@ class AgentHubLogManager:
             context={"log_dir": str(self.log_dir), "level": self.level_name},
         )
         return self.log_dir
+
+    def shutdown(self) -> None:
+        """Close and detach managed file handlers (used on shutdown and pytest teardown)."""
+        with self._lock:
+            root_logger = logging.getLogger("agenthub")
+            for h in self._managed_handlers:
+                root_logger.removeHandler(h)
+                if h is not self.ring_handler:
+                    with contextlib.suppress(Exception):
+                        h.close()
+            self._managed_handlers.clear()
+            self._initialized = False
 
     def set_level(self, level_name: str) -> str:
         norm = level_name.upper().strip()

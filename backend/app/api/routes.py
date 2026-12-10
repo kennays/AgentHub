@@ -147,12 +147,15 @@ def create_api_router(hub: HubManager) -> APIRouter:
             home / ".gemini",
             home / ".codex",
             home / ".claude",
+            (home / "AppData" / "Local" / "Temp").resolve(),
             Path(tempfile.gettempdir()).resolve(),
         ]
         if os.name == "nt" and Path("C:/Temp").exists():
             allowed_roots.append(Path("C:/Temp").resolve())
-        if not p.is_file() or not any(str(p).lower().startswith(str(r).lower()) for r in allowed_roots):
+        if not any(str(p).lower().startswith(str(r).lower()) for r in allowed_roots):
             raise HTTPException(status_code=403, detail="Access denied outside agent directories")
+        if not p.is_file():
+            raise HTTPException(status_code=404, detail="Source temporary image file no longer exists on disk")
         return FileResponse(p)
 
     # -----------------------------------------------------------------

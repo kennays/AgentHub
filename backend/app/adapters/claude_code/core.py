@@ -694,7 +694,14 @@ def prepare_claude_migration_payload(
                         pending_blocks.append({"type": "image", "source": src})
                         media_migrated += 1
                     else:
-                        warnings.append(f"跳过无法编码的用户图片附件: {mb.filename or mb.local_path or 'unknown'}")
+                        fname = mb.filename or mb.local_path or "unknown"
+                        w_msg = (
+                            f"源会话临时图片早已被系统清理，已跳过原图搬运: {fname}"
+                            if mb.extra_fields.get("missing_on_disk")
+                            else f"跳过无法编码的用户图片附件: {fname}"
+                        )
+                        if w_msg not in warnings:
+                            warnings.append(w_msg)
                 if ev.text and not (ev.text == "[Image]" and ev.media):
                     pending_blocks.append({"type": "text", "text": ev.text})
             else:

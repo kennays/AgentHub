@@ -676,3 +676,16 @@ def test_structured_logging_redaction_trace_and_diagnostic_bundle(tmp_path: Path
         assert "diagnostics/schema_health.json" in names
         jsonl_in_zip = zf.read("logs/agenthub.jsonl").decode("utf-8")
         assert "SUPERSECRETKEY998877665544" not in jsonl_in_zip
+
+
+def test_slow_batch_endpoint_thresholds_and_test_log_isolation(tmp_path: Path) -> None:
+    """Ensure batch endpoints like /api/reindex (>1.2s) stay INFO on 200 OK and pytest never touches DEFAULT_LOG_DIR."""
+    from app.core.logging_system import DEFAULT_LOG_DIR, LOG_MANAGER
+    from app.main import _slow_request_threshold_ms
+
+    assert LOG_MANAGER.log_dir.resolve() != DEFAULT_LOG_DIR.resolve()
+    assert _slow_request_threshold_ms("POST", "/api/reindex") >= 60_000.0
+    assert _slow_request_threshold_ms("POST", "/api/command") >= 60_000.0
+    assert _slow_request_threshold_ms("POST", "/api/migrate") >= 20_000.0
+    assert _slow_request_threshold_ms("GET", "/api/overview") == 3_000.0
+

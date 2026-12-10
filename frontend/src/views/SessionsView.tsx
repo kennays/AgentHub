@@ -70,10 +70,38 @@ export function SessionsView({
   const buildDefaultMigTitle = (src: Vendor, dst: Vendor, rawTitle: string) =>
     `[${VENDOR_NAMES[src]}→${VENDOR_NAMES[dst]}] ${rawTitle}`;
 
-  const resolveMediaSrc = (m: MediaBlock) =>
-    m.asset_id
-      ? hubApi.mediaAssetUrl(m.asset_id)
-      : m.data_url || m.remote_url || (m.local_path ? hubApi.localMediaUrl(m.local_path) : "");
+  const resolveMediaSrc = (m: MediaBlock) => {
+    if (m.asset_id) return hubApi.mediaAssetUrl(m.asset_id);
+    if (m.data_url) return m.data_url;
+    if (m.remote_url) return m.remote_url;
+    if (m.extra_fields?.missing_on_disk) return "";
+    return m.local_path ? hubApi.localMediaUrl(m.local_path) : "";
+  };
+
+  const renderMediaItem = (m: MediaBlock, idx: number) => {
+    const src = resolveMediaSrc(m);
+    if (src) {
+      return <img key={idx} className="sv-media-img" src={src} alt={m.filename || "media"} />;
+    }
+    if (m.extra_fields?.missing_on_disk) {
+      return (
+        <div
+          key={idx}
+          style={{
+            fontSize: 11.5,
+            color: "var(--text-tertiary)",
+            padding: "4px 8px",
+            margin: "4px 0",
+            border: "1px dashed var(--border)",
+            borderRadius: 6,
+          }}
+        >
+          🖼️ 原客户端临时图片已被系统清理: {m.filename || m.local_path}
+        </div>
+      );
+    }
+    return null;
+  };
 
   const openMigrateDialog = () => {
     if (!selected) return;
@@ -355,12 +383,7 @@ export function SessionsView({
                         <div className="sv-fold-body">
                           {`[参数]\n${inputText}`}
                           {pairedResult ? `\n\n[返回结果]\n${pairedResult.text || "(空)"}` : ""}
-                          {pairedResult?.media?.map((m, mi) => {
-                            const src = resolveMediaSrc(m);
-                            return src ? (
-                              <img key={mi} className="sv-media-img" src={src} alt={m.filename || "tool-media"} />
-                            ) : null;
-                          })}
+                          {pairedResult?.media?.map((m, mi) => renderMediaItem(m, mi))}
                         </div>
                       </details>
                     );
@@ -376,12 +399,7 @@ export function SessionsView({
                         </summary>
                         <div className="sv-fold-body">
                           {ev.text}
-                          {ev.media.map((m, mi) => {
-                            const src = resolveMediaSrc(m);
-                            return src ? (
-                              <img key={mi} className="sv-media-img" src={src} alt={m.filename || "tool-media"} />
-                            ) : null;
-                          })}
+                          {ev.media.map((m, mi) => renderMediaItem(m, mi))}
                         </div>
                       </details>
                     );
@@ -413,12 +431,7 @@ export function SessionsView({
                         </strong>
                         <span>{formatShortTime(ev.timestamp)}</span>
                       </div>
-                      {ev.media.map((m, mi) => {
-                        const src = resolveMediaSrc(m);
-                        return src ? (
-                          <img key={mi} className="sv-media-img" src={src} alt={m.filename || "media"} />
-                        ) : null;
-                      })}
+                      {ev.media.map((m, mi) => renderMediaItem(m, mi))}
                       <MarkdownRenderer content={ev.text || ""} />
                     </div>
                   );
