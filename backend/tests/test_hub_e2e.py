@@ -466,3 +466,119 @@ def test_forked_cli_and_desktop_surface_layer_separation(tmp_path: Path) -> None
         assert type(bundle.cli_surface) is not type(bundle.desktop_surface)
         assert type(bundle.cli_surface) is not type(adapter)
         assert type(bundle.desktop_surface) is not type(adapter)
+
+
+def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
+    """Verify target_surface defaults to BOTH and strictly isolates CLI-only vs Desktop-only writes."""
+    import json
+    from app.models.ir import IREvent, IRSession, Role, TargetSurface
+
+    # Default must be BOTH
+    default_req = MigrationRequest(
+        source_vendor=Vendor.ANTIGRAVITY,
+        source_session_id="src-1",
+        target_vendor=Vendor.CODEX,
+    )
+    assert default_req.target_surface == TargetSurface.BOTH
+
+    src_agy = IRSession(
+        id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        vendor=Vendor.ANTIGRAVITY,
+        title="Surface Selective Sync Test",
+        created_at="2026-12-10T05:00:00Z",
+        updated_at="2026-12-10T05:01:00Z",
+        events=[
+            IREvent(kind=EventKind.MESSAGE, role=Role.USER, text="Test selective surface routing"),
+            IREvent(kind=EventKind.THINKING, role=Role.ASSISTANT, text="Routing to chosen surface"),
+            IREvent(kind=EventKind.MESSAGE, role=Role.ASSISTANT, text="Surface isolated cleanly."),
+        ],
+    )
+
+    # 1. Codex CLI-only vs Desktop-only
+    codex_home = tmp_path / "codex_surf"
+    codex_home.mkdir(parents=True)
+    sc = sqlite3.connect(str(codex_home / "state_5.sqlite"))
+    sc.execute(
+        "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, created_at INT, updated_at INT, source TEXT, model_provider TEXT, cwd TEXT, title TEXT, sandbox_policy TEXT, approval_mode TEXT)"
+    )
+    sc.commit()
+    sc.close()
+
+    codex_adapter = CodexAdapter(codex_home=codex_home)
+    res_codex_cli = codex_adapter.write_migrated_session(
+        src_agy,
+        MigrationRequest(
+            source_vendor=Vendor.ANTIGRAVITY,
+            source_session_id=src_agy.id,
+            target_vendor=Vendor.CODEX,
+            target_surface=TargetSurface.CLI,
+        ),
+        target_home_override=codex_home,
+    )
+    assert res_codex_cli.synced_surfaces == ["cli"]
+    assert (codex_home / "session_index.jsonl").is_file()
+    assert res_codex_cli.target_session_id in (codex_home / "session_index.jsonl").read_text(encoding="utf-8")
+    sc_chk = sqlite3.connect(str(codex_home / "state_5.sqlite"))
+    assert sc_chk.execute("SELECT COUNT(*) FROM threads WHERE id=?", (res_codex_cli.target_session_id,)).fetchone() == (0,)
+    sc_chk.close()
+
+    res_codex_desk = codex_adapter.write_migrated_session(
+        src_agy,
+        MigrationRequest(
+            source_vendor=Vendor.ANTIGRAVITY,
+            source_session_id=src_agy.id,
+            target_vendor=Vendor.CODEX,
+            target_surface=TargetSurface.DESKTOP,
+        ),
+        target_home_override=codex_home,
+    )
+    assert res_codex_desk.synced_surfaces == ["desktop"]
+    assert res_codex_desk.target_session_id not in (codex_home / "session_index.jsonl").read_text(encoding="utf-8")
+    sc_chk2 = sqlite3.connect(str(codex_home / "state_5.sqlite"))
+    assert sc_chk2.execute("SELECT COUNT(*) FROM threads WHERE id=?", (res_codex_desk.target_session_id,)).fetchone() == (1,)
+    sc_chk2.close()
+
+    # 2. Antigravity CLI-only (no brain/ or annotations/, roundtrip readable directly from SQLite!)
+    agy_gem = tmp_path / "agy_surf_gem"
+    agy_home = agy_gem / "antigravity"
+    agy_home.mkdir(parents=True)
+    src_codex = src_agy.model_copy(update={"vendor": Vendor.CODEX})
+    agy_adapter = AntigravityAdapter(gemini_home=agy_gem)
+    res_agy_cli = agy_adapter.write_migrated_session(
+        src_codex,
+        MigrationRequest(
+            source_vendor=Vendor.CODEX,
+            source_session_id=src_codex.id,
+            target_vendor=Vendor.ANTIGRAVITY,
+            target_surface=TargetSurface.CLI,
+        ),
+        target_home_override=agy_home,
+    )
+    assert res_agy_cli.synced_surfaces == ["cli"]
+    assert not (agy_home / "annotations" / f"{res_agy_cli.target_session_id}.pbtxt").exists()
+    assert not (agy_home / "brain" / res_agy_cli.target_session_id).exists()
+    loaded_cli_agy = agy_adapter.load_session(res_agy_cli.target_session_id)
+    assert loaded_cli_agy is not None
+    assert loaded_cli_agy.storage_channel == "sqlite_cli"
+    assert loaded_cli_agy.message_count == 2
+    assert loaded_cli_agy.thinking_count == 1
+
+    # 3. Claude Desktop-only vs CLI-only
+    claude_home = tmp_path / "claude_surf"
+    claude_adapter = ClaudeCodeAdapter(claude_home=claude_home)
+    res_claude_desk = claude_adapter.write_migrated_session(
+        src_agy,
+        MigrationRequest(
+            source_vendor=Vendor.ANTIGRAVITY,
+            source_session_id=src_agy.id,
+            target_vendor=Vendor.CLAUDE,
+            target_surface=TargetSurface.DESKTOP,
+            target_cwd=str(tmp_path / "cproj"),
+        ),
+        target_home_override=claude_home,
+    )
+    assert res_claude_desk.synced_surfaces == ["desktop"]
+    assert not (claude_home / "history.jsonl").exists()
+    companion_ct = Path(res_claude_desk.target_path).parent / res_claude_desk.target_session_id / "custom-title.json"
+    assert companion_ct.is_file()
+    assert json.loads(companion_ct.read_text(encoding="utf-8"))["sessionId"] == res_claude_desk.target_session_id

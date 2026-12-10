@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import { ArrowRightLeft, Brain, Download, Folder, Terminal, Wrench } from "lucide-react";
 import { hubApi } from "../api/client";
-import type { IREvent, MigrationResult, SessionDetail, SessionSummary, Vendor } from "../api/types";
+import type {
+  IREvent,
+  MigrationResult,
+  SessionDetail,
+  SessionSummary,
+  TargetSurface,
+  Vendor,
+} from "../api/types";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
 import { formatShortTime, VENDOR_NAMES, VendorBadge } from "../components/VendorBadge";
 
@@ -29,6 +36,7 @@ export function SessionsView({
   // Cross-vendor migration modal state
   const [migOpen, setMigOpen] = useState<boolean>(false);
   const [migTarget, setMigTarget] = useState<Vendor>("claude");
+  const [migSurface, setMigSurface] = useState<TargetSurface>("both");
   const [migCwd, setMigCwd] = useState<string>("");
   const [migTitle, setMigTitle] = useState<string>("");
   const [migStrategy, setMigStrategy] = useState<"active_window" | "full_history">("active_window");
@@ -69,6 +77,7 @@ export function SessionsView({
     );
     const firstTarget = crossVendors[0];
     setMigTarget(firstTarget);
+    setMigSurface("both");
     setMigCwd((selected.project_path || "").replace(/\//g, "\\"));
     setMigTitle(buildDefaultMigTitle(selected.vendor, firstTarget, selected.title));
     setMigResult(null);
@@ -83,6 +92,7 @@ export function SessionsView({
         source_vendor: selected.vendor,
         source_session_id: selected.id,
         target_vendor: migTarget,
+        target_surface: migSurface,
         target_cwd: migCwd.trim() || null,
         compaction_strategy: migStrategy,
         preserve_thinking: migKeepThinking,
@@ -439,6 +449,32 @@ export function SessionsView({
                 ))}
             </select>
 
+            <label style={{ fontSize: 12, fontWeight: 600 }}>同步目标端（默认全部同步）</label>
+            <div className="pill-row" style={{ gap: 8 }}>
+              {(
+                [
+                  { key: "both", label: "全部同步 (桌面端 + CLI)" },
+                  { key: "desktop", label: "仅桌面端 (Desktop)" },
+                  { key: "cli", label: "仅命令行 (CLI)" },
+                ] as Array<{ key: TargetSurface; label: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`pill ${migSurface === opt.key ? "pill-active" : ""}`}
+                  style={{ flex: 1, padding: "6px 10px", textAlign: "center" }}
+                  onClick={() => setMigSurface(opt.key)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: -4 }}>
+              {migSurface === "both" && "同时写入底层会话文件、CLI 恢复索引及桌面端本地 SQLite/搜索目录。"}
+              {migSurface === "desktop" && "仅注册桌面客户端侧边栏目录、搜索库与 UI 投影，不写入 CLI 历史索引。"}
+              {migSurface === "cli" && "仅生成命令行 resume 会话文件与 CLI 索引，不改动桌面端本地数据库。"}
+            </div>
+
             <label style={{ fontSize: 12, fontWeight: 600 }}>目标工作区路径 (cwd，可选)</label>
             <input
               className="ctrl-input"
@@ -494,51 +530,63 @@ export function SessionsView({
                 }}
               >
                 <div style={{ color: "var(--success)", fontWeight: 700, marginBottom: 4 }}>
-                  ✅ 迁移完成（已同步写入桌面端本地目录与搜索索引）！事件 {migResult.events_migrated} · 思考{" "}
-                  {migResult.thinking_blocks_migrated} · 工具转换 {migResult.tool_calls_translated}
+                  ✅ 迁移完成（已同步至：
+                  {(migResult.target_surface || "both") === "both"
+                    ? "桌面端 + CLI"
+                    : migResult.target_surface === "desktop"
+                      ? "仅桌面端"
+                      : "仅命令行 CLI"}
+                  ）！事件 {migResult.events_migrated} · 思考 {migResult.thinking_blocks_migrated} · 工具转换{" "}
+                  {migResult.tool_calls_translated}
                 </div>
                 <div style={{ wordBreak: "break-all" }}>文件: {migResult.target_path}</div>
-                <div
-                  style={{
-                    marginTop: 6,
-                    padding: "6px 8px",
-                    borderRadius: 6,
-                    background: "rgba(245, 158, 11, 0.12)",
-                    border: "1px solid rgba(245, 158, 11, 0.35)",
-                    color: "var(--text-primary)",
-                    lineHeight: 1.5,
-                  }}
-                >
-                  💡 <b>桌面端显示提示</b>：
-                  {migResult.target_vendor === "antigravity" ? (
-                    <>
-                      Antigravity 桌面端的侧边栏索引由后台 <code>language_server</code> 进程常驻内存维护，请
-                      <b>完全关闭并重启一次 Antigravity 客户端</b>（仅 <code>Ctrl+R</code> 不会重启后台进程），即可在侧边栏对应项目下看到并点开该对话。
-                    </>
-                  ) : (
-                    <>
-                      若 {VENDOR_NAMES[migResult.target_vendor]} 桌面客户端当前正处于打开状态，请切回该客户端按{" "}
-                      <code>Ctrl+R</code> 重载窗口（或重启一次客户端），即可在侧边栏和会话搜索中立即看到该对话。
-                    </>
-                  )}
-                </div>
-                <div style={{ marginTop: 6, fontWeight: 600 }}>或点击复制 CLI 续聊命令：</div>
-                <pre
-                  style={{
-                    margin: "4px 0 0",
-                    padding: 8,
-                    background: "var(--bg-editor)",
-                    borderRadius: 6,
-                    cursor: "pointer",
-                    whiteSpace: "pre-wrap",
-                  }}
-                  onClick={() => {
-                    navigator.clipboard.writeText(migResult.resume_command);
-                    onToast("续聊命令已复制到剪贴板！");
-                  }}
-                >
-                  {migResult.resume_command}
-                </pre>
+                {(migResult.target_surface || "both") !== "cli" && (
+                  <div
+                    style={{
+                      marginTop: 6,
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      background: "rgba(245, 158, 11, 0.12)",
+                      border: "1px solid rgba(245, 158, 11, 0.35)",
+                      color: "var(--text-primary)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    💡 <b>桌面端显示提示</b>：
+                    {migResult.target_vendor === "antigravity" ? (
+                      <>
+                        Antigravity 桌面端的侧边栏索引由后台 <code>language_server</code> 进程常驻内存维护，请
+                        <b>完全关闭并重启一次 Antigravity 客户端</b>（仅 <code>Ctrl+R</code> 不会重启后台进程），即可在侧边栏对应项目下看到并点开该对话。
+                      </>
+                    ) : (
+                      <>
+                        若 {VENDOR_NAMES[migResult.target_vendor]} 桌面客户端当前正处于打开状态，请切回该客户端按{" "}
+                        <code>Ctrl+R</code> 重载窗口（或重启一次客户端），即可在侧边栏和会话搜索中立即看到该对话。
+                      </>
+                    )}
+                  </div>
+                )}
+                {(migResult.target_surface || "both") !== "desktop" && (
+                  <>
+                    <div style={{ marginTop: 6, fontWeight: 600 }}>点击复制 CLI 续聊命令：</div>
+                    <pre
+                      style={{
+                        margin: "4px 0 0",
+                        padding: 8,
+                        background: "var(--bg-editor)",
+                        borderRadius: 6,
+                        cursor: "pointer",
+                        whiteSpace: "pre-wrap",
+                      }}
+                      onClick={() => {
+                        navigator.clipboard.writeText(migResult.resume_command);
+                        onToast("续聊命令已复制到剪贴板！");
+                      }}
+                    >
+                      {migResult.resume_command}
+                    </pre>
+                  </>
+                )}
               </div>
             )}
 

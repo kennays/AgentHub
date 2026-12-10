@@ -7,10 +7,20 @@ from typing import Any
 
 from app.adapters.antigravity.cli_surface import AntigravityCliSurface
 from app.adapters.antigravity.config_store import AntigravityConfigStore
-from app.adapters.antigravity.core import prepare_antigravity_migration_payload
+from app.adapters.antigravity.core import (
+    TRAJECTORY_SOURCE_CLI,
+    TRAJECTORY_SOURCE_DESKTOP,
+    prepare_antigravity_migration_payload,
+)
 from app.adapters.antigravity.desktop_surface import AntigravityDesktopSurface
 from app.adapters.base import ComposedAgentAdapter
-from app.models.ir import IRSession, MigrationRequest, MigrationResult, Vendor
+from app.models.ir import (
+    IRSession,
+    MigrationRequest,
+    MigrationResult,
+    TargetSurface,
+    Vendor,
+)
 
 
 class AntigravityAdapter(ComposedAgentAdapter):
@@ -39,12 +49,18 @@ class AntigravityAdapter(ComposedAgentAdapter):
         )
         return sorted(ids)
 
+    def _load_one(self, conv_id: str, *, known_projects: list[str]) -> IRSession | None:
+        sess = self.desktop_surface.parse_conversation(conv_id, known_projects=known_projects)
+        if sess is not None:
+            return sess
+        return self.cli_surface.parse_conversation_db(conv_id)
+
     def load_all_sessions(self) -> list[IRSession]:
         known_projects = self.desktop_surface.known_project_paths()
         sessions: list[IRSession] = []
         for cid in self._discover_conversation_ids():
             try:
-                sess = self.desktop_surface.parse_conversation(cid, known_projects=known_projects)
+                sess = self._load_one(cid, known_projects=known_projects)
                 if sess and sess.event_count > 0:
                     sessions.append(sess)
             except Exception:
@@ -53,7 +69,7 @@ class AntigravityAdapter(ComposedAgentAdapter):
         return sessions
 
     def load_session(self, session_id: str) -> IRSession | None:
-        return self.desktop_surface.parse_conversation(
+        return self._load_one(
             session_id, known_projects=self.desktop_surface.known_project_paths()
         )
 
@@ -76,14 +92,25 @@ class AntigravityAdapter(ComposedAgentAdapter):
             config_home=effective_cfg_home,
         )
 
-        # Forked distribution: 1) Core SQLite conversation DB, 2) Desktop sidecars + summary/FTS5 index
-        conv_db_path = self.cli_surface.write_conversation_db(target_agy_home, prepared)
-        self.desktop_surface.write_desktop_sidecars_and_index(target_agy_home, prepared)
+        is_cli_only = request.target_surface == TargetSurface.CLI
+        traj_src = TRAJECTORY_SOURCE_CLI if is_cli_only else TRAJECTORY_SOURCE_DESKTOP
+        conv_db_path = self.cli_surface.write_conversation_db(
+            target_agy_home, prepared, trajectory_source=traj_src
+        )
+
+        synced: list[str] = []
+        if request.target_surface in (TargetSurface.BOTH, TargetSurface.DESKTOP):
+            self.desktop_surface.write_desktop_sidecars_and_index(target_agy_home, prepared)
+            synced.append("desktop")
+        if request.target_surface in (TargetSurface.BOTH, TargetSurface.CLI):
+            synced.append("cli")
 
         return MigrationResult(
             source_vendor=source_session.vendor,
             source_session_id=source_session.id,
             target_vendor=Vendor.ANTIGRAVITY,
+            target_surface=request.target_surface,
+            synced_surfaces=synced,
             target_session_id=prepared.target_id,
             target_path=str(conv_db_path),
             resume_command=self.platform.build_resume_command(

@@ -34,6 +34,7 @@ from app.models.ir import (
     MediaBlock,
     MigrationRequest,
     Role,
+    TargetSurface,
     TokenUsage,
     Vendor,
 )
@@ -429,15 +430,16 @@ def prepare_codex_migration_payload(
             events = events[last_comp_idx:]
             compaction_applied = True
 
+    is_cli_only = request.target_surface == TargetSurface.CLI
     session_meta_payload: dict[str, Any] = {
         "session_id": resolved_id,
         "id": resolved_id,
         "timestamp": now_iso,
         "cwd": str(resolved_cwd),
         "runtime_workspace_roots": [str(resolved_cwd)],
-        "originator": "Codex Desktop",
+        "originator": "codex_cli_rs" if is_cli_only else "Codex Desktop",
         "cli_version": dmeta["cli_version"],
-        "source": "vscode",
+        "source": "cli" if is_cli_only else "vscode",
         "thread_source": "user",
         "model_provider": "openai",
         "history_mode": "paginated",

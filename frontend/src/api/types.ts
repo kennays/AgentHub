@@ -4,6 +4,7 @@
  */
 
 export type Vendor = "codex" | "claude" | "antigravity";
+export type TargetSurface = "both" | "desktop" | "cli";
 
 export type EventKind =
   | "message"
@@ -97,6 +98,7 @@ export interface MigrationRequest {
   source_vendor: Vendor;
   source_session_id: string;
   target_vendor: Vendor;
+  target_surface?: TargetSurface;
   target_cwd?: string | null;
   compaction_strategy: "active_window" | "full_history";
   preserve_thinking: boolean;
@@ -108,6 +110,8 @@ export interface MigrationResult {
   source_vendor: Vendor;
   source_session_id: string;
   target_vendor: Vendor;
+  target_surface?: TargetSurface;
+  synced_surfaces?: string[];
   target_session_id: string;
   target_path: string;
   resume_command: string;

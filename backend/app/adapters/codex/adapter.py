@@ -16,7 +16,13 @@ from app.adapters.codex.core import (
 )
 from app.adapters.codex.desktop_surface import CodexDesktopSurface
 from app.adapters.common import generate_uuid7
-from app.models.ir import IRSession, MigrationRequest, MigrationResult, Vendor
+from app.models.ir import (
+    IRSession,
+    MigrationRequest,
+    MigrationResult,
+    TargetSurface,
+    Vendor,
+)
 
 
 class CodexAdapter(ComposedAgentAdapter):
@@ -104,14 +110,23 @@ class CodexAdapter(ComposedAgentAdapter):
             desktop_meta=desktop_meta,
         )
 
-        # Forked distribution: 1) CLI surface rollout + index, 2) Desktop surface 3-SQLite projection
-        out_path = self.cli_surface.write_rollout_and_index(target_home, prepared)
-        self.desktop_surface.register_thread(target_home, out_path, prepared)
+        # Rollout JSONL is the backing store referenced by both CLI and Desktop
+        out_path = self.cli_surface.write_rollout_file(target_home, prepared)
+        synced: list[str] = []
+
+        if request.target_surface in (TargetSurface.BOTH, TargetSurface.DESKTOP):
+            self.desktop_surface.register_thread(target_home, out_path, prepared)
+            synced.append("desktop")
+        if request.target_surface in (TargetSurface.BOTH, TargetSurface.CLI):
+            self.cli_surface.append_cli_index(target_home, prepared)
+            synced.append("cli")
 
         return MigrationResult(
             source_vendor=source_session.vendor,
             source_session_id=source_session.id,
             target_vendor=Vendor.CODEX,
+            target_surface=request.target_surface,
+            synced_surfaces=synced,
             target_session_id=prepared.target_id,
             target_path=str(out_path),
             resume_command=self.platform.build_resume_command("codex", prepared.target_id, prepared.target_cwd, prepared.title),

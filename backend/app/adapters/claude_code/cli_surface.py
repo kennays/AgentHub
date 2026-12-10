@@ -37,11 +37,13 @@ class ClaudeCliSurface(BaseSessionSurface):
                     result.append(f)
         return result
 
-    def write_session_and_history(self, target_home: Path, prepared: PreparedClaudeMigration) -> Path:
+    def write_session_file(self, target_home: Path, prepared: PreparedClaudeMigration) -> Path:
         proj_dir_name = encode_claude_project_dir(prepared.target_cwd)
         out_path = target_home / "projects" / proj_dir_name / f"{prepared.target_id}.jsonl"
         atomic_write_bytes(out_path, prepared.jsonl_bytes)
+        return out_path
 
+    def append_cli_history(self, target_home: Path, prepared: PreparedClaudeMigration) -> None:
         try:
             hist_path = target_home / "history.jsonl"
             hist_path.parent.mkdir(parents=True, exist_ok=True)
@@ -63,4 +65,7 @@ class ClaudeCliSurface(BaseSessionSurface):
         except Exception as exc:
             prepared.warnings.append(f"history.jsonl 索引追加告警: {exc}")
 
+    def write_session_and_history(self, target_home: Path, prepared: PreparedClaudeMigration) -> Path:
+        out_path = self.write_session_file(target_home, prepared)
+        self.append_cli_history(target_home, prepared)
         return out_path

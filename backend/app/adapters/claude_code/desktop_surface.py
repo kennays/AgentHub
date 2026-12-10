@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 
 from app.adapters.base import BaseSessionSurface, SurfaceKind
+from app.adapters.claude_code.core import PreparedClaudeMigration
+from app.adapters.common import atomic_write_bytes
 from app.models.ir import Vendor
 
 
@@ -49,3 +51,16 @@ class ClaudeDesktopSurface(BaseSessionSurface):
                 subagent_ids.append(sf.stem)
 
         return custom_title, subagent_ids
+
+    def write_companion_metadata(self, session_jsonl_path: Path, prepared: PreparedClaudeMigration) -> None:
+        """Persist Desktop companion `<session-id>/custom-title.json` metadata."""
+        try:
+            ct_file = session_jsonl_path.parent / prepared.target_id / "custom-title.json"
+            payload = json.dumps(
+                {"customTitle": prepared.title, "sessionId": prepared.target_id},
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n"
+            atomic_write_bytes(ct_file, payload.encode("utf-8"))
+        except Exception as exc:
+            prepared.warnings.append(f"Claude Desktop 伴生标题元数据写入告警: {exc}")

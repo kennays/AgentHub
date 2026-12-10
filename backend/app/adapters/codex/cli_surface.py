@@ -73,8 +73,8 @@ class CodexCliSurface(BaseSessionSurface):
     def parse_rollout(self, path: Path) -> dict[str, Any]:
         return parse_rollout_jsonl(path)
 
-    def write_rollout_and_index(self, target_home: Path, prepared: PreparedCodexMigration) -> Path:
-        """Persist rollout JSONL file and register into session_index.jsonl for CLI `codex resume`."""
+    def write_rollout_file(self, target_home: Path, prepared: PreparedCodexMigration) -> Path:
+        """Persist canonical rollout JSONL file to sessions/YYYY/MM/DD/."""
         dt_local = datetime.now()
         fname = f"rollout-{dt_local.strftime('%Y-%m-%dT%H-%M-%S')}-{prepared.target_id}.jsonl"
         out_path = (
@@ -86,8 +86,12 @@ class CodexCliSurface(BaseSessionSurface):
             / fname
         )
         atomic_write_bytes(out_path, prepared.jsonl_bytes)
+        return out_path
 
+    def append_cli_index(self, target_home: Path, prepared: PreparedCodexMigration) -> None:
+        """Register session in session_index.jsonl for `codex resume` CLI discovery."""
         sidx_path = target_home / "session_index.jsonl"
+        sidx_path.parent.mkdir(parents=True, exist_ok=True)
         idx_entry = (
             json.dumps(
                 {"id": prepared.target_id, "thread_name": prepared.title, "updated_at": prepared.now_iso},
@@ -97,4 +101,8 @@ class CodexCliSurface(BaseSessionSurface):
         )
         with open(sidx_path, "a", encoding="utf-8") as fp:
             fp.write(idx_entry)
+
+    def write_rollout_and_index(self, target_home: Path, prepared: PreparedCodexMigration) -> Path:
+        out_path = self.write_rollout_file(target_home, prepared)
+        self.append_cli_index(target_home, prepared)
         return out_path

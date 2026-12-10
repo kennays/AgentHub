@@ -13,7 +13,13 @@ from app.adapters.claude_code.core import (
     prepare_claude_migration_payload,
 )
 from app.adapters.claude_code.desktop_surface import ClaudeDesktopSurface
-from app.models.ir import IRSession, MigrationRequest, MigrationResult, Vendor
+from app.models.ir import (
+    IRSession,
+    MigrationRequest,
+    MigrationResult,
+    TargetSurface,
+    Vendor,
+)
 
 
 class ClaudeCodeAdapter(ComposedAgentAdapter):
@@ -80,12 +86,22 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
 
         target_home = (target_home_override or self.home).expanduser().resolve()
         prepared = prepare_claude_migration_payload(source_session, request)
-        out_path = self.cli_surface.write_session_and_history(target_home, prepared)
+        out_path = self.cli_surface.write_session_file(target_home, prepared)
+
+        synced: list[str] = []
+        if request.target_surface in (TargetSurface.BOTH, TargetSurface.DESKTOP):
+            self.desktop_surface.write_companion_metadata(out_path, prepared)
+            synced.append("desktop")
+        if request.target_surface in (TargetSurface.BOTH, TargetSurface.CLI):
+            self.cli_surface.append_cli_history(target_home, prepared)
+            synced.append("cli")
 
         return MigrationResult(
             source_vendor=source_session.vendor,
             source_session_id=source_session.id,
             target_vendor=Vendor.CLAUDE,
+            target_surface=request.target_surface,
+            synced_surfaces=synced,
             target_session_id=prepared.target_id,
             target_path=str(out_path),
             resume_command=self.platform.build_resume_command(

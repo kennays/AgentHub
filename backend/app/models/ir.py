@@ -18,6 +18,12 @@ class Vendor(StrEnum):
     ANTIGRAVITY = "antigravity"
 
 
+class TargetSurface(StrEnum):
+    BOTH = "both"
+    DESKTOP = "desktop"
+    CLI = "cli"
+
+
 class Role(StrEnum):
     USER = "user"
     ASSISTANT = "assistant"
@@ -192,6 +198,7 @@ class MigrationRequest(FlexibleIRModel):
     source_vendor: Vendor
     source_session_id: str
     target_vendor: Vendor
+    target_surface: TargetSurface = TargetSurface.BOTH
     target_cwd: str | None = None
     compaction_strategy: str = "active_window"
     preserve_thinking: bool = True
@@ -203,6 +210,8 @@ class MigrationResult(FlexibleIRModel):
     source_vendor: Vendor
     source_session_id: str
     target_vendor: Vendor
+    target_surface: TargetSurface = TargetSurface.BOTH
+    synced_surfaces: list[str] = Field(default_factory=lambda: ["desktop", "cli"])
     target_session_id: str
     target_path: str
     resume_command: str
