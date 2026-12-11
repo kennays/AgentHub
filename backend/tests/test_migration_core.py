@@ -898,3 +898,360 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
 
     upgraded = HubDatabase(legacy_db)
     assert upgraded.count_recycle_bin_sessions() == 0
+
+
+def test_read_time_canonical_tool_input_populated_across_all_3_vendors(tmp_path: Path) -> None:
+    """Verify Claude, Codex, and Antigravity populate typed `IREvent.canonical_input` AT READ TIME
+    while preserving raw `IREvent.tool_input` losslessly.
+    """
+    # 1. Claude JSONL (including Windows `PowerShell` and `Read`)
+    claude_home = tmp_path / "claude_canon"
+    pdir = claude_home / "projects" / "D--CanonProj"
+    pdir.mkdir(parents=True)
+    sid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    (pdir / f"{sid}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "uuid": "u1",
+                        "parentUuid": None,
+                        "sessionId": sid,
+                        "cwd": "D:\\CanonProj",
+                        "timestamp": "2026-12-11T01:00:00Z",
+                        "message": {"role": "user", "content": "Check project"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "uuid": "a1",
+                        "parentUuid": "u1",
+                        "sessionId": sid,
+                        "cwd": "D:\\CanonProj",
+                        "timestamp": "2026-12-11T01:00:02Z",
+                        "message": {
+                            "role": "assistant",
+                            "model": "claude-sonnet-4-6",
+                            "content": [
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_ps_1",
+                                    "name": "PowerShell",
+                                    "input": {"command": "Get-Location", "description": "Check dir", "timeout": 4000},
+                                },
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_rd_1",
+                                    "name": "Read",
+                                    "input": {"file_path": "D:\\CanonProj\\main.py", "offset": 10, "limit": 25},
+                                },
+                            ],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    c_sess = ClaudeCodeAdapter(claude_home=claude_home).load_session(sid)
+    assert c_sess is not None
+    c_calls = [e for e in c_sess.events if e.kind == EventKind.TOOL_CALL]
+    assert len(c_calls) == 2
+    assert c_calls[0].canonical_tool == "Bash"
+    assert c_calls[0].canonical_input is not None and c_calls[0].canonical_input.valid is True
+    assert c_calls[0].canonical_input.command == "Get-Location"
+    assert c_calls[0].canonical_input.timeout_ms == 4000
+    assert c_calls[0].tool_input == {"command": "Get-Location", "description": "Check dir", "timeout": 4000}
+
+    assert c_calls[1].canonical_input is not None and c_calls[1].canonical_input.valid is True
+    assert c_calls[1].canonical_input.path == "D:\\CanonProj\\main.py"
+    assert c_calls[1].canonical_input.start_line == 10 and c_calls[1].canonical_input.line_count == 25
+
+    # 2. Codex rollout JSONL with relative V4A `apply_patch` resolved against session `cwd`
+    codex_home = tmp_path / "codex_canon"
+    rdir = codex_home / "sessions" / "2026" / "12" / "11"
+    rdir.mkdir(parents=True)
+    tid = "019d1111-2222-7333-8444-555555555555"
+    (rdir / f"rollout-2026-12-11T01-00-00-{tid}.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-11T01:00:00Z",
+                        "type": "session_meta",
+                        "payload": {"id": tid, "cwd": "D:\\CanonProj", "history_mode": "legacy"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-11T01:00:01Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Patch dotfile"}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-11T01:00:02Z",
+                        "type": "response_item",
+                        "payload": {
+                            "type": "custom_tool_call",
+                            "call_id": "call_patch_dot",
+                            "name": "apply_patch",
+                            "input": "*** Begin Patch\n*** Update File: ./src/.env.example\n@@\n-PORT=3000\n+PORT=8765\n*** End Patch",
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    x_sess = CodexAdapter(codex_home=codex_home).load_session(tid)
+    assert x_sess is not None
+    x_call = next(e for e in x_sess.events if e.kind == EventKind.TOOL_CALL)
+    assert x_call.canonical_input is not None and x_call.canonical_input.valid is True
+    assert x_call.canonical_input.path == "D:\\CanonProj\\src\\.env.example"
+    assert len(x_call.canonical_input.hunks) == 1
+    assert x_call.canonical_input.hunks[0].old_string == "PORT=3000"
+    assert x_call.canonical_input.hunks[0].new_string == "PORT=8765"
+
+    # 3. Antigravity transcript JSONL
+    gem_home = tmp_path / "gem_canon"
+    agy_logs = gem_home / "antigravity" / "brain" / sid / ".system_generated" / "logs"
+    agy_logs.mkdir(parents=True)
+    (agy_logs / "transcript.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "Read lines"}),
+                json.dumps(
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "",
+                        "tool_calls": [
+                            {"name": "read_file", "args": {"Path": "D:/CanonProj/main.py", "StartLine": 5, "EndLine": 14}}
+                        ],
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    a_sess = AntigravityAdapter(gemini_home=gem_home).load_session(sid)
+    assert a_sess is not None
+    a_call = next(e for e in a_sess.events if e.kind == EventKind.TOOL_CALL)
+    assert a_call.canonical_input is not None and a_call.canonical_input.valid is True
+    assert a_call.canonical_input.path == "D:/CanonProj/main.py"
+    assert a_call.canonical_input.start_line == 5
+    assert a_call.canonical_input.line_count == 10
+
+
+def test_cursor_4th_vendor_plugin_codec_without_touching_central_code() -> None:
+    """Prove adding a 4th vendor (Cursor with `relative_workspace_path`) requires ONLY registering
+    an isolated `BaseVendorToolCodec` — zero edits to existing vendor codecs or `tool_translator.py`.
+    """
+    from typing import Any
+    from app.models.tool_ir import CanonicalToolInput
+    from app.services.tool_translator import (
+        emit_target_tool_call,
+        normalize_source_tool_call,
+        register_tool_codec,
+        unregister_tool_codec,
+    )
+    from app.vendors.tool_codec import BaseVendorToolCodec, collect_extra_args, resolve_against_cwd
+
+    class CursorToolCodec(BaseVendorToolCodec):
+        vendor = "cursor"
+
+        def parse_to_canonical(
+            self,
+            canonical_kind: str,
+            raw_name: str,
+            inp: dict[str, Any],
+            *,
+            cwd: str = "",
+        ) -> CanonicalToolInput:
+            if canonical_kind == "Read":
+                rel = inp.get("relative_workspace_path")
+                s_line = inp.get("start_line_one_indexed")
+                e_line = inp.get("end_line_one_indexed_inclusive")
+                l_cnt = (
+                    (e_line - s_line + 1)
+                    if (isinstance(s_line, int) and isinstance(e_line, int) and e_line >= s_line)
+                    else None
+                )
+                return CanonicalToolInput(
+                    tool_kind="Read",
+                    path=resolve_against_cwd(rel, cwd) if isinstance(rel, str) else None,
+                    start_line=s_line if isinstance(s_line, int) else None,
+                    line_count=l_cnt,
+                    extra_args=collect_extra_args(
+                        inp,
+                        {"relative_workspace_path", "start_line_one_indexed", "end_line_one_indexed_inclusive"},
+                    ),
+                )
+            return CanonicalToolInput(tool_kind=canonical_kind, extra_args=dict(inp))
+
+        def emit_from_canonical(
+            self,
+            canonical: CanonicalToolInput,
+            *,
+            default_target_name: str,
+        ) -> tuple[str, dict[str, Any]]:
+            if canonical.tool_kind == "Read":
+                out: dict[str, Any] = {"relative_workspace_path": canonical.path or "", **canonical.extra_args}
+                if canonical.start_line is not None:
+                    out["start_line_one_indexed"] = canonical.start_line
+                    if canonical.line_count is not None:
+                        out["end_line_one_indexed_inclusive"] = canonical.start_line + canonical.line_count - 1
+                return default_target_name, out
+            return default_target_name, dict(canonical.extra_args)
+
+    try:
+        register_tool_codec(
+            "cursor",
+            CursorToolCodec(),
+            tool_aliases={"Read": ["read_file"]},
+            target_names={"Read": "read_file"},
+        )
+
+        # Cursor -> CanonicalToolInput (resolves relative_workspace_path against cwd without eating leading dot!)
+        cursor_raw = {
+            "relative_workspace_path": "./.github/workflows/ci.yml",
+            "start_line_one_indexed": 5,
+            "end_line_one_indexed_inclusive": 14,
+        }
+        c_kind, canon = normalize_source_tool_call("cursor", "read_file", cursor_raw, cwd="D:/Work/CursorApp")
+        assert c_kind == "Read" and canon.valid is True
+        assert canon.path == "D:/Work/CursorApp/.github/workflows/ci.yml"
+        assert canon.start_line == 5 and canon.line_count == 10
+
+        # CanonicalToolInput -> Claude, Codex, Antigravity
+        cl_name, cl_inp, _ = emit_target_tool_call(Vendor.CLAUDE, "read_file", cursor_raw, canonical_input=canon)
+        assert cl_name == "Read"
+        assert cl_inp == {"file_path": "D:/Work/CursorApp/.github/workflows/ci.yml", "offset": 5, "limit": 10}
+
+        cx_name, cx_inp, _ = emit_target_tool_call(Vendor.CODEX, "read_file", cursor_raw, canonical_input=canon)
+        assert cx_name == "read_file"
+        assert cx_inp == {"path": "D:/Work/CursorApp/.github/workflows/ci.yml", "offset": 5, "limit": 10}
+
+        ag_name, ag_inp, _ = emit_target_tool_call(Vendor.ANTIGRAVITY, "read_file", cursor_raw, canonical_input=canon)
+        assert ag_name == "read_file"
+        assert ag_inp == {"Path": "D:/Work/CursorApp/.github/workflows/ci.yml", "StartLine": 5, "EndLine": 14}
+
+        # Reverse direction: Claude `Read` -> Cursor `read_file`
+        cur_name, cur_inp, _ = emit_target_tool_call(
+            "cursor",
+            "Read",
+            {"file_path": "D:/Work/CursorApp/app.ts", "offset": 1, "limit": 30},
+            source_vendor=Vendor.CLAUDE,
+        )
+        assert cur_name == "read_file"
+        assert cur_inp == {
+            "relative_workspace_path": "D:/Work/CursorApp/app.ts",
+            "start_line_one_indexed": 1,
+            "end_line_one_indexed_inclusive": 30,
+        }
+    finally:
+        unregister_tool_codec("cursor")
+
+
+def test_mandatory_field_gate_drift_alert_and_raw_passthrough_fallback(tmp_path: Path) -> None:
+    """Verify unmapped future parameter names trigger `unmapped_tool_param` SchemaDrift notices
+    and safely fall back to raw passthrough instead of emitting broken empty `{"path": ""}` calls.
+    """
+    from app.core.schema_tolerant import DRIFT_REGISTRY
+    from app.services.tool_translator import normalize_source_tool_call
+
+    DRIFT_REGISTRY.clear()
+
+    # Simulate a future Claude Code upgrade renaming `file_path` -> `future_target_uri_2028`
+    unmapped_raw = {"future_target_uri_2028": "file:///D:/Work/app.py", "encoding": "utf-8"}
+    kind, canon = normalize_source_tool_call("claude", "Read", unmapped_raw, cwd="D:/Work")
+    assert kind == "Read"
+    assert canon.valid is False
+    assert canon.missing_fields == ["path"]
+
+    notices = [d for d in DRIFT_REGISTRY.list_notices(vendor="claude") if d["kind"] == "unmapped_tool_param"]
+    assert len(notices) == 1
+    assert "future_target_uri_2028" in notices[0]["sample_keys"]
+
+    # Migrate a session containing this unmapped-param tool call to Codex AND Antigravity
+    src = IRSession(
+        id="claude-unmapped-param-src",
+        vendor=Vendor.CLAUDE,
+        title="Unmapped Tool Param Fallback Test",
+        project_path="D:/Work",
+        created_at="2026-12-11T02:00:00Z",
+        updated_at="2026-12-11T02:01:00Z",
+        events=[
+            IREvent(kind=EventKind.MESSAGE, role=Role.USER, text="Read app.py"),
+            IREvent(
+                kind=EventKind.TOOL_CALL,
+                role=Role.ASSISTANT,
+                tool_name="Read",
+                canonical_tool="Read",
+                canonical_input=canon,
+                tool_call_id="call_unmapped_1",
+                tool_input=unmapped_raw,
+            ),
+            IREvent(
+                kind=EventKind.TOOL_RESULT,
+                role=Role.TOOL,
+                tool_name="Read",
+                tool_call_id="call_unmapped_1",
+                text="print('ok')",
+            ),
+        ],
+    )
+
+    codex_dir = tmp_path / "codex_fallback"
+    res_codex = CodexAdapter(codex_home=codex_dir).write_migrated_session(
+        src,
+        MigrationRequest(
+            source_vendor=Vendor.CLAUDE,
+            source_session_id=src.id,
+            target_vendor=Vendor.CODEX,
+            target_surface=TargetSurface.CLI,
+            target_cwd=str(tmp_path),
+        ),
+        target_home_override=codex_dir,
+    )
+    assert any("缺少标准必填参数 (path)" in w for w in res_codex.warnings)
+    rollout_lines = [json.loads(ln) for ln in Path(res_codex.target_path).read_text(encoding="utf-8").splitlines() if ln.strip()]
+    fn_call = next(
+        r["payload"]
+        for r in rollout_lines
+        if r.get("type") == "response_item" and r.get("payload", {}).get("type") == "function_call"
+    )
+    # MUST NOT be `read_file({"path": ""})`! Must preserve raw `Read` + original `future_target_uri_2028`!
+    assert fn_call["name"] == "Read"
+    assert json.loads(fn_call["arguments"]) == unmapped_raw
+
+    agy_dir = tmp_path / "agy_fallback" / "antigravity"
+    res_agy = AntigravityAdapter(gemini_home=tmp_path / "agy_fallback").write_migrated_session(
+        src,
+        MigrationRequest(
+            source_vendor=Vendor.CLAUDE,
+            source_session_id=src.id,
+            target_vendor=Vendor.ANTIGRAVITY,
+            target_surface=TargetSurface.BOTH,
+            target_cwd=str(tmp_path),
+        ),
+        target_home_override=agy_dir,
+    )
+    assert any("缺少标准必填参数 (path)" in w for w in res_agy.warnings)
+    transcript_path = agy_dir / "brain" / res_agy.target_session_id / ".system_generated" / "logs" / "transcript.jsonl"
+    t_steps = [json.loads(ln) for ln in transcript_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    planner_tc = next(s["tool_calls"][0] for s in t_steps if s.get("tool_calls"))
+    assert planner_tc["name"] == "Read"
+    assert planner_tc["args"] == unmapped_raw

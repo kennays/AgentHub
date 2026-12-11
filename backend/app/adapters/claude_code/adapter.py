@@ -17,6 +17,7 @@ from app.adapters.claude_code.core import (
     prepare_claude_migration_payload,
 )
 from app.adapters.claude_code.desktop_surface import ClaudeDesktopSurface
+from app.adapters.claude_code.tool_codec import ClaudeToolCodec
 from app.models.ir import (
     IRSession,
     MigrationRequest,
@@ -46,6 +47,7 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
         self.cli_surface = ClaudeCliSurface(self.home)
         self.desktop_surface = ClaudeDesktopSurface(self.home)
         self.config_store = ClaudeConfigStore(self.home, self.claude_json)
+        self.tool_codec = ClaudeToolCodec()
 
     def _parse_one(self, path: Path) -> IRSession | None:
         custom_title, subagent_ids = self.desktop_surface.read_companion_metadata(path)

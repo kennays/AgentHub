@@ -19,6 +19,7 @@ from app.adapters.codex.core import (
     resolve_codex_target_cwd,
 )
 from app.adapters.codex.desktop_surface import CodexDesktopSurface
+from app.adapters.codex.tool_codec import CodexToolCodec
 from app.adapters.common import generate_uuid7
 from app.models.ir import (
     IRSession,
@@ -42,6 +43,7 @@ class CodexAdapter(ComposedAgentAdapter):
         self.cli_surface = CodexCliSurface(self.home)
         self.desktop_surface = CodexDesktopSurface(self.home, self.platform)
         self.config_store = CodexConfigStore(self.home)
+        self.tool_codec = CodexToolCodec()
 
     def _merged_catalog(self) -> dict[str, dict[str, Any]]:
         catalog = self.cli_surface.read_index_catalog()

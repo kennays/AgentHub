@@ -81,6 +81,7 @@ class VendorPluginBundle:
         preferences: PreferenceCapability,
         cli_surface: Any | None = None,
         desktop_surface: Any | None = None,
+        tool_codec: Any | None = None,
     ) -> None:
         self.vendor = vendor
         self.reader = reader
@@ -90,6 +91,7 @@ class VendorPluginBundle:
         self.preferences = preferences
         self.cli_surface = cli_surface
         self.desktop_surface = desktop_surface
+        self.tool_codec = tool_codec
 
     @classmethod
     def from_unified_adapter(cls, adapter: Any) -> "VendorPluginBundle":
@@ -103,6 +105,7 @@ class VendorPluginBundle:
             preferences=cfg_store,
             cli_surface=getattr(adapter, "cli_surface", None),
             desktop_surface=getattr(adapter, "desktop_surface", None),
+            tool_codec=getattr(adapter, "tool_codec", None),
         )
 
 

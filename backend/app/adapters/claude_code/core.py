@@ -44,7 +44,11 @@ from app.models.ir import (
     Vendor,
 )
 from app.services.media_store import export_media_to_file
-from app.services.tool_translator import canonicalize_tool_name, translate_tool_call
+from app.services.tool_translator import (
+    canonicalize_tool_name,
+    emit_target_tool_call,
+    normalize_source_tool_call,
+)
 
 PINNED_CLAUDE_CLI_VERSION = "2.1.308"
 
@@ -407,6 +411,13 @@ def parse_claude_jsonl_session(
                     component="claude.jsonl.block",
                     record_label="tool_use",
                 )
+                raw_tool_inp = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                canon_kind, canon_inp = normalize_source_tool_call(
+                    "claude",
+                    tname,
+                    raw_tool_inp,
+                    cwd=cwd,
+                )
                 events.append(
                     IREvent(
                         index=len(events),
@@ -414,9 +425,10 @@ def parse_claude_jsonl_session(
                         role=Role.ASSISTANT,
                         timestamp=ts,
                         tool_name=tname,
-                        canonical_tool=canonicalize_tool_name(tname, source_vendor="claude"),
+                        canonical_tool=canon_kind,
+                        canonical_input=canon_inp,
                         tool_call_id=blk.get("id") if isinstance(blk.get("id"), str) else None,
-                        tool_input=blk.get("input") if isinstance(blk.get("input"), dict) else {},
+                        tool_input=raw_tool_inp,
                         provenance=prov,
                         extra_fields=extra_blk,
                     )
@@ -741,8 +753,22 @@ def prepare_claude_migration_payload(
             seen_call_ids.add(cid)
             orig_inp = ev.tool_input if isinstance(ev.tool_input, dict) else ({"raw_input": ev.tool_input} if ev.tool_input else {})
             if request.translate_tools:
-                tname, tinp = translate_tool_call(ev.tool_name, ev.tool_input, Vendor.CLAUDE)
-                if tname != ev.tool_name or tinp != orig_inp:
+                tname, tinp, resolved_canon = emit_target_tool_call(
+                    Vendor.CLAUDE,
+                    ev.tool_name,
+                    ev.tool_input,
+                    canonical_input=ev.canonical_input,
+                    source_vendor=source_session.vendor,
+                    cwd=source_session.project_path,
+                )
+                if not resolved_canon.valid and resolved_canon.tool_kind not in ("Custom", "MCP"):
+                    w_msg = (
+                        f"工具 {ev.tool_name or resolved_canon.tool_kind} 缺少标准必填参数 "
+                        f"({','.join(resolved_canon.missing_fields)})，已自动降级保留源端原始入参。"
+                    )
+                    if w_msg not in warnings:
+                        warnings.append(w_msg)
+                elif tname != ev.tool_name or tinp != orig_inp:
                     tools_translated += 1
             else:
                 tname = ev.tool_name or "unknown_tool"

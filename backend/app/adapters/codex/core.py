@@ -44,11 +44,13 @@ from app.models.ir import (
     TokenUsage,
     Vendor,
 )
+from app.models.tool_ir import CanonicalToolInput
 from app.services.media_store import export_media_to_file
 from app.services.tool_translator import (
     build_codex_file_changes,
     canonicalize_tool_name,
-    translate_tool_call,
+    emit_target_tool_call,
+    normalize_source_tool_call,
 )
 
 PINNED_CODEX_VERSION = "0.148.0"
@@ -359,13 +361,20 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                         args_parsed = args_raw
                 else:
                     args_parsed = args_raw if isinstance(args_raw, dict) else {}
+                canon_kind, canon_inp = normalize_source_tool_call(
+                    "codex",
+                    tname,
+                    args_parsed,
+                    cwd=cwd,
+                )
                 events.append(
                     IREvent(
                         kind=EventKind.TOOL_CALL,
                         role=Role.ASSISTANT,
                         timestamp=ts,
                         tool_name=tname,
-                        canonical_tool=canonicalize_tool_name(tname, source_vendor="codex"),
+                        canonical_tool=canon_kind,
+                        canonical_input=canon_inp,
                         tool_call_id=str(pl.get("call_id") or pl.get("id") or ""),
                         tool_input=args_parsed,
                         provenance=prov,
@@ -411,15 +420,18 @@ def parse_rollout_jsonl(path: Path) -> dict[str, Any]:
                 cid = str(pl.get("id") or f"ws_{idx}")
                 action = pl.get("action") if isinstance(pl.get("action"), dict) else {}
                 q_str = str(pl.get("query") or action.get("query") or action.get("url") or "")
+                ws_inp = {"query": q_str}
+                ws_kind, ws_canon = normalize_source_tool_call("codex", "web_search", ws_inp, cwd=cwd)
                 events.append(
                     IREvent(
                         kind=EventKind.TOOL_CALL,
                         role=Role.ASSISTANT,
                         timestamp=ts,
                         tool_name="web_search",
-                        canonical_tool="WebSearch",
+                        canonical_tool=ws_kind,
+                        canonical_input=ws_canon,
                         tool_call_id=cid,
-                        tool_input={"query": q_str},
+                        tool_input=ws_inp,
                         provenance=prov,
                     )
                 )
@@ -628,6 +640,8 @@ def _project_codex_desktop_tool_item(
     *,
     cid: str,
     canonical_kind: str,
+    canonical_input: CanonicalToolInput | None,
+    source_vendor: Vendor | str | None,
     tname: str,
     tinp: dict[str, Any],
     raw_tool_name: str | None,
@@ -642,9 +656,15 @@ def _project_codex_desktop_tool_item(
     # 1. File Edit / Write -> native `fileChange` card
     if canonical_kind in ("Edit", "Write") or tname in ("apply_patch", "write_file"):
         src_dict = raw_tool_input if isinstance(raw_tool_input, dict) else tinp
-        changes = build_codex_file_changes(raw_tool_name or tname, src_dict)
+        changes = build_codex_file_changes(
+            raw_tool_name or tname,
+            src_dict,
+            canonical_input=canonical_input,
+            source_vendor=source_vendor,
+            cwd=str(resolved_cwd),
+        )
         if not changes and tinp != src_dict:
-            changes = build_codex_file_changes(tname, tinp)
+            changes = build_codex_file_changes(tname, tinp, source_vendor="codex", cwd=str(resolved_cwd))
         if changes:
             return "fileChange", {
                 "type": "fileChange",
@@ -874,8 +894,11 @@ def prepare_codex_migration_payload(
     warnings: list[str] = []
     generated_ids: deque[str] = deque()
     seen_calls: set[str] = set()
-    # cid -> (canonical_kind, translated_name, translated_input, raw_name, raw_input)
-    pending_call_info: dict[str, tuple[str, str, dict[str, Any], str | None, dict[str, Any] | str | None]] = {}
+    # cid -> (canonical_kind, translated_name, translated_input, raw_name, raw_input, canonical_input)
+    pending_call_info: dict[
+        str,
+        tuple[str, str, dict[str, Any], str | None, dict[str, Any] | str | None, CanonicalToolInput | None],
+    ] = {}
     thinking_migrated = 0
     tools_translated = 0
     media_migrated = 0
@@ -1159,17 +1182,37 @@ def prepare_codex_migration_payload(
                 generated_ids.append(cid)
             seen_calls.add(cid)
 
-            canonical_kind = ev.canonical_tool or canonicalize_tool_name(ev.tool_name)
+            canonical_kind = (
+                ev.canonical_input.tool_kind
+                if ev.canonical_input is not None
+                else (ev.canonical_tool or canonicalize_tool_name(ev.tool_name, source_vendor=source_session.vendor))
+            )
             orig_inp = ev.tool_input if isinstance(ev.tool_input, dict) else ({"raw_input": ev.tool_input} if ev.tool_input else {})
+            resolved_canon: CanonicalToolInput | None = ev.canonical_input
             if request.translate_tools:
-                tname, tinp = translate_tool_call(ev.tool_name, ev.tool_input, Vendor.CODEX)
-                if tname != ev.tool_name or tinp != orig_inp:
+                tname, tinp, resolved_canon = emit_target_tool_call(
+                    Vendor.CODEX,
+                    ev.tool_name,
+                    ev.tool_input,
+                    canonical_input=ev.canonical_input,
+                    source_vendor=source_session.vendor,
+                    cwd=source_session.project_path,
+                )
+                canonical_kind = resolved_canon.tool_kind
+                if not resolved_canon.valid and resolved_canon.tool_kind not in ("Custom", "MCP"):
+                    w_msg = (
+                        f"工具 {ev.tool_name or resolved_canon.tool_kind} 缺少标准必填参数 "
+                        f"({','.join(resolved_canon.missing_fields)})，已自动降级保留源端原始入参。"
+                    )
+                    if w_msg not in warnings:
+                        warnings.append(w_msg)
+                elif tname != ev.tool_name or tinp != orig_inp:
                     tools_translated += 1
             else:
                 tname = ev.tool_name or "unknown_tool"
                 tinp = ev.tool_input if isinstance(ev.tool_input, dict) else {"input": ev.tool_input}
 
-            pending_call_info[cid] = (canonical_kind, tname, tinp, ev.tool_name, ev.tool_input)
+            pending_call_info[cid] = (canonical_kind, tname, tinp, ev.tool_name, ev.tool_input, resolved_canon)
             emit_record(
                 ev_ts,
                 "response_item",
@@ -1201,7 +1244,7 @@ def prepare_codex_migration_payload(
                 continue
             cur_turn = ensure_open_turn(ev_ts)
             turn_has_response = True
-            canonical_kind, tname, tinp, raw_tname, raw_tinp = pending_call_info.get(
+            canonical_kind, tname, tinp, raw_tname, raw_tinp, resolved_canon = pending_call_info.get(
                 cid,
                 (
                     ev.canonical_tool or canonicalize_tool_name(ev.tool_name),
@@ -1209,6 +1252,7 @@ def prepare_codex_migration_payload(
                     {},
                     ev.tool_name,
                     None,
+                    ev.canonical_input,
                 ),
             )
             # Support tool-returned images (screenshots, browser captures, MCP images)
@@ -1247,6 +1291,8 @@ def prepare_codex_migration_payload(
             proj_type, proj_obj = _project_codex_desktop_tool_item(
                 cid=cid,
                 canonical_kind=canonical_kind,
+                canonical_input=resolved_canon,
+                source_vendor=source_session.vendor,
                 tname=tname,
                 tinp=tinp,
                 raw_tool_name=raw_tname,

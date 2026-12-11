@@ -11,6 +11,8 @@ from enum import StrEnum
 from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.models.tool_ir import CanonicalToolInput
+
 
 class Vendor(StrEnum):
     CODEX = "codex"
@@ -69,6 +71,7 @@ class IREvent(FlexibleIRModel):
     canonical_tool: str | None = None
     tool_call_id: str | None = None
     tool_input: dict[str, Any] | str | None = None
+    canonical_input: CanonicalToolInput | None = None
     is_error: bool = False
 
     media: list[MediaBlock] = Field(default_factory=list)

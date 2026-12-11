@@ -52,7 +52,7 @@ from app.core.schema_tolerant import (
     heuristic_text_from_unknown,
 )
 from app.models.ir import EventKind, IREvent, IRSession, MediaBlock, Role, TokenUsage, Vendor
-from app.services.tool_translator import canonicalize_tool_name
+from app.services.tool_translator import canonicalize_tool_name, normalize_source_tool_call
 
 
 class AntigravityDesktopSurface(BaseSessionSurface):
@@ -266,6 +266,11 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                         if tname == "send_message" and isinstance(targs.get("Recipient"), str):
                             parent_session_id = parent_session_id or targs["Recipient"].strip('" ')
 
+                        canon_kind, canon_inp = normalize_source_tool_call(
+                            "antigravity",
+                            tname,
+                            targs,
+                        )
                         events.append(
                             IREvent(
                                 index=len(events),
@@ -273,7 +278,8 @@ class AntigravityDesktopSurface(BaseSessionSurface):
                                 role=Role.ASSISTANT,
                                 timestamp=ts,
                                 tool_name=tname,
-                                canonical_tool=canonicalize_tool_name(tname),
+                                canonical_tool=canon_kind,
+                                canonical_input=canon_inp,
                                 tool_call_id=cid,
                                 tool_input=targs,
                                 provenance={**prov, "tool_index": tc_idx},

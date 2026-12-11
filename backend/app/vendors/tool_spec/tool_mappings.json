@@ -1,12 +1,12 @@
 {
-  "schema_version": 1,
-  "description": "Declarative tool alias and cross-vendor target mapping table. Add newly introduced vendor tools here without modifying Python code.",
+  "schema_version": 2,
+  "description": "Declarative tool alias, per-vendor ownership, and cross-vendor target mapping table. Add newly introduced vendor tools here without modifying Python code.",
   "canonical_aliases": {
     "Bash": [
-      "Bash", "Shell", "shell", "bash", "exec_command", "shell_command",
-      "run_shell_command", "run_in_terminal", "run_terminal_command",
-      "run_terminal_cmd", "write_stdin", "LocalShellCall", "run_command",
-      "shell_exec", "Monitor", "AwaitShell"
+      "Bash", "PowerShell", "powershell", "Shell", "shell", "bash",
+      "exec_command", "shell_command", "run_shell_command", "run_in_terminal",
+      "run_terminal_command", "run_terminal_cmd", "write_stdin", "LocalShellCall",
+      "run_command", "shell_exec", "Monitor", "AwaitShell"
     ],
     "Read": [
       "Read", "read", "ReadFile", "read_file", "view", "view_file"
@@ -34,15 +34,14 @@
     ],
     "Agent": [
       "Agent", "Task", "task", "Subagent", "subagent", "invoke_subagent",
-      "define_subagent", "manage_subagents", "spawn_agent", "spawn_subagent",
-      "wait_agent", "send_input", "close_agent", "resume_agent"
+      "spawn_agent", "spawn_subagent"
     ],
     "SendMessage": [
-      "SendMessage", "send_message"
+      "SendMessage", "send_message", "send_input"
     ],
     "Plan": [
-      "Plan", "TodoWrite", "TodoList", "update_plan", "update_steps",
-      "update_focus", "manage_task", "EnterPlanMode", "ExitPlanMode"
+      "Plan", "TodoWrite", "update_plan", "update_steps",
+      "update_focus", "manage_task"
     ],
     "AskUserQuestion": [
       "AskUserQuestion", "ask_question", "request_user_input",
@@ -53,6 +52,30 @@
     ],
     "Skill": [
       "Skill", "skill"
+    ]
+  },
+  "vendor_tool_owners": {
+    "claude": [
+      "Bash", "PowerShell", "powershell", "Monitor", "AwaitShell",
+      "Read", "Write", "Edit", "MultiEdit", "Grep", "Glob",
+      "WebSearch", "WebFetch", "Agent", "Task", "SendMessage",
+      "TodoWrite", "AskUserQuestion", "Skill"
+    ],
+    "codex": [
+      "exec_command", "shell", "shell_command", "write_stdin", "LocalShellCall",
+      "read_file", "write_file", "apply_patch", "ApplyPatch",
+      "grep_files", "list_dir", "list_directory",
+      "web_search", "web_search_call", "web_fetch",
+      "spawn_agent", "spawn_subagent", "send_input",
+      "update_plan", "request_user_input", "request_user_input_async",
+      "view_image", "skill"
+    ],
+    "antigravity": [
+      "run_command", "read_file", "view_file", "write_file", "write_to_file",
+      "edit_file", "replace_file_content", "multi_replace_file_content",
+      "grep_search", "find_by_name", "search_web", "read_url_content",
+      "invoke_subagent", "send_message", "update_steps", "update_focus",
+      "manage_task", "ask_question", "skill"
     ]
   },
   "target_native_names": {

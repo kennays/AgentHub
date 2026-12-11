@@ -29,7 +29,7 @@ from app.adapters.common import (
 )
 from app.models.ir import EventKind, IRSession, MediaBlock, MigrationRequest, Role, TargetSurface, Vendor
 from app.services.media_store import export_media_to_file
-from app.services.tool_translator import translate_tool_call
+from app.services.tool_translator import emit_target_tool_call
 
 STEP_STATUS_DONE = 3
 STEP_STATUS_ERROR = 7
@@ -610,8 +610,22 @@ def prepare_antigravity_migration_payload(
             target_cid = src_cid or f"agenthub-{target_id[:8]}-{gen_call_seq}"
             orig_inp = ev.tool_input if isinstance(ev.tool_input, dict) else ({"raw_input": ev.tool_input} if ev.tool_input else {})
             if request.translate_tools:
-                tname, tinp = translate_tool_call(ev.tool_name, ev.tool_input, Vendor.ANTIGRAVITY)
-                if tname != ev.tool_name or tinp != orig_inp:
+                tname, tinp, resolved_canon = emit_target_tool_call(
+                    Vendor.ANTIGRAVITY,
+                    ev.tool_name,
+                    ev.tool_input,
+                    canonical_input=ev.canonical_input,
+                    source_vendor=source_session.vendor,
+                    cwd=source_session.project_path,
+                )
+                if not resolved_canon.valid and resolved_canon.tool_kind not in ("Custom", "MCP"):
+                    w_msg = (
+                        f"工具 {ev.tool_name or resolved_canon.tool_kind} 缺少标准必填参数 "
+                        f"({','.join(resolved_canon.missing_fields)})，已自动降级保留源端原始入参。"
+                    )
+                    if w_msg not in warnings:
+                        warnings.append(w_msg)
+                elif tname != ev.tool_name or tinp != orig_inp:
                     tools_translated += 1
             else:
                 tname = ev.tool_name or "unknown_tool"

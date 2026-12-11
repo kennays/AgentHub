@@ -17,6 +17,7 @@ from app.adapters.antigravity.core import (
     prepare_antigravity_migration_payload,
 )
 from app.adapters.antigravity.desktop_surface import AntigravityDesktopSurface
+from app.adapters.antigravity.tool_codec import AntigravityToolCodec
 from app.adapters.base import ComposedAgentAdapter
 from app.models.ir import (
     IRSession,
@@ -45,6 +46,7 @@ class AntigravityAdapter(ComposedAgentAdapter):
         self.cli_surface = AntigravityCliSurface(self.agy_home)
         self.desktop_surface = AntigravityDesktopSurface(self.agy_home, self.config_home)
         self.config_store = AntigravityConfigStore(self.gemini_home, self.config_home)
+        self.tool_codec = AntigravityToolCodec()
 
     def _discover_conversation_ids(self) -> list[str]:
         ids = (

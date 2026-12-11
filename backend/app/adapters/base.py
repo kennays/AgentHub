@@ -178,11 +178,12 @@ class BaseAgentAdapter(ABC):
 
 
 class ComposedAgentAdapter(BaseAgentAdapter):
-    """Layered vendor facade composing forked CLI & Desktop surfaces plus a shared VendorConfigStore."""
+    """Layered vendor facade composing forked CLI & Desktop surfaces, isolated ToolCodec, and VendorConfigStore."""
 
     cli_surface: BaseSessionSurface
     desktop_surface: BaseSessionSurface
     config_store: BaseVendorConfigStore
+    tool_codec: Any | None = None
 
     def list_sessions(self) -> list[IRSessionSummary]:
         return [

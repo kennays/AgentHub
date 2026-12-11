@@ -29,7 +29,7 @@ from app.adapters.common import (
     readonly_sqlite_conn,
 )
 from app.models.ir import EventKind, IREvent, IRSession, Role, TokenUsage, Vendor
-from app.services.tool_translator import canonicalize_tool_name
+from app.services.tool_translator import canonicalize_tool_name, normalize_source_tool_call
 
 
 def _decode_pb_fields(data: bytes) -> list[tuple[int, int, int | bytes]]:
@@ -242,6 +242,12 @@ class AntigravityCliSurface(BaseSessionSurface):
                         except Exception:
                             args_obj = {}
                         pending_calls.append((cid, tname))
+                        canon_kind, canon_inp = normalize_source_tool_call(
+                            "antigravity",
+                            tname,
+                            args_obj,
+                            cwd=proj_path,
+                        )
                         events.append(
                             IREvent(
                                 index=len(events),
@@ -249,7 +255,8 @@ class AntigravityCliSurface(BaseSessionSurface):
                                 role=Role.ASSISTANT,
                                 timestamp=step_ts,
                                 tool_name=tname,
-                                canonical_tool=canonicalize_tool_name(tname),
+                                canonical_tool=canon_kind,
+                                canonical_input=canon_inp,
                                 tool_call_id=cid,
                                 tool_input=args_obj,
                                 provenance=prov,

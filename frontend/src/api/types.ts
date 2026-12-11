@@ -27,6 +27,45 @@ export interface MediaBlock {
   extra_fields?: Record<string, unknown>;
 }
 
+export interface CanonicalToolInput {
+  tool_kind: string;
+  valid: boolean;
+  missing_fields: string[];
+  command?: string | null;
+  cwd?: string | null;
+  description?: string | null;
+  timeout_ms?: number | null;
+  path?: string | null;
+  start_line?: number | null;
+  line_count?: number | null;
+  content?: string | null;
+  op_kind?: string | null;
+  hunks?: Array<{ old_string: string; new_string: string }>;
+  pattern?: string | null;
+  include_globs?: string[];
+  case_insensitive?: boolean | null;
+  query?: string | null;
+  domains?: string[];
+  url?: string | null;
+  prompt?: string | null;
+  agent_type?: string | null;
+  role?: string | null;
+  recipient?: string | null;
+  message?: string | null;
+  plan_steps?: Array<{ title: string; status: string }>;
+  explanation?: string | null;
+  questions?: Array<{
+    id: string;
+    header: string;
+    question: string;
+    multi_select: boolean;
+    options: Array<{ label: string; description: string }>;
+  }>;
+  skill_name?: string | null;
+  skill_args?: unknown;
+  extra_args?: Record<string, unknown>;
+}
+
 export interface IREvent {
   index: number;
   kind: EventKind;
@@ -35,6 +74,7 @@ export interface IREvent {
   text?: string | null;
   tool_name?: string | null;
   canonical_tool?: string | null;
+  canonical_input?: CanonicalToolInput | null;
   tool_call_id?: string | null;
   tool_input?: Record<string, unknown> | string | null;
   is_error: boolean;

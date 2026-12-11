@@ -33,6 +33,7 @@ from app.core.schema_tolerant import (
     introspect_sqlite_table,
 )
 from app.models.ir import EventKind, IREvent, MediaBlock, Role, Vendor
+from app.services.tool_translator import normalize_source_tool_call
 
 
 class CodexDesktopSurface(BaseSessionSurface):
@@ -231,15 +232,18 @@ class CodexDesktopSurface(BaseSessionSurface):
                     cmd = obj.get("command")
                     cmd_str = " ".join(cmd) if isinstance(cmd, list) else str(cmd or "")
                     cwd_val = obj.get("cwd") or ""
+                    cmd_inp = {"cmd": cmd_str, **({"workdir": cwd_val} if cwd_val else {})}
+                    c_kind, c_canon = normalize_source_tool_call("codex", "exec_command", cmd_inp, cwd=str(cwd_val))
                     events.append(
                         IREvent(
                             kind=EventKind.TOOL_CALL,
                             role=Role.ASSISTANT,
                             timestamp=ts,
                             tool_name="exec_command",
-                            canonical_tool="Bash",
+                            canonical_tool=c_kind,
+                            canonical_input=c_canon,
                             tool_call_id=cid,
-                            tool_input={"cmd": cmd_str, **({"workdir": cwd_val} if cwd_val else {})},
+                            tool_input=cmd_inp,
                             provenance=prov,
                         )
                     )
@@ -265,15 +269,18 @@ class CodexDesktopSurface(BaseSessionSurface):
                 elif itype == "fileChange":
                     cid = str(obj.get("id") or f"fc_{r['rollout_ordinal']}")
                     changes = obj.get("changes") or []
+                    fc_inp = {"changes": changes}
+                    fc_kind, fc_canon = normalize_source_tool_call("codex", "apply_patch", fc_inp)
                     events.append(
                         IREvent(
                             kind=EventKind.TOOL_CALL,
                             role=Role.ASSISTANT,
                             timestamp=ts,
                             tool_name="apply_patch",
-                            canonical_tool="Edit",
+                            canonical_tool=fc_kind,
+                            canonical_input=fc_canon,
                             tool_call_id=cid,
-                            tool_input={"changes": changes},
+                            tool_input=fc_inp,
                             provenance=prov,
                         )
                     )
@@ -294,15 +301,18 @@ class CodexDesktopSurface(BaseSessionSurface):
                     srv = obj.get("server") or "mcp"
                     tl = obj.get("tool") or "tool"
                     tname = f"mcp__{srv}__{tl}"
+                    mcp_inp = obj.get("arguments") if isinstance(obj.get("arguments"), dict) else {}
+                    m_kind, m_canon = normalize_source_tool_call("codex", tname, mcp_inp)
                     events.append(
                         IREvent(
                             kind=EventKind.TOOL_CALL,
                             role=Role.ASSISTANT,
                             timestamp=ts,
                             tool_name=tname,
-                            canonical_tool="MCP",
+                            canonical_tool=m_kind,
+                            canonical_input=m_canon,
                             tool_call_id=cid,
-                            tool_input=obj.get("arguments") if isinstance(obj.get("arguments"), dict) else {},
+                            tool_input=mcp_inp,
                             provenance=prov,
                         )
                     )
@@ -345,15 +355,29 @@ class CodexDesktopSurface(BaseSessionSurface):
                     )
                 elif itype == "webSearch":
                     cid = str(obj.get("id") or f"ws_{r['rollout_ordinal']}")
+                    action = obj.get("action") if isinstance(obj.get("action"), dict) else {}
+                    res_list = obj.get("results") if isinstance(obj.get("results"), list) else []
+                    first_res = res_list[0] if (res_list and isinstance(res_list[0], dict)) else {}
+                    q_str = str(
+                        obj.get("query")
+                        or action.get("query")
+                        or action.get("url")
+                        or first_res.get("url")
+                        or first_res.get("title")
+                        or ""
+                    )
+                    ws_inp = {"query": q_str}
+                    ws_kind, ws_canon = normalize_source_tool_call("codex", "web_search", ws_inp)
                     events.append(
                         IREvent(
                             kind=EventKind.TOOL_CALL,
                             role=Role.ASSISTANT,
                             timestamp=ts,
                             tool_name="web_search",
-                            canonical_tool="WebSearch",
+                            canonical_tool=ws_kind,
+                            canonical_input=ws_canon,
                             tool_call_id=cid,
-                            tool_input={"query": obj.get("query") or ""},
+                            tool_input=ws_inp,
                             provenance=prov,
                         )
                     )
