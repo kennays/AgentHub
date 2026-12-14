@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Blocks, Lock, Plug, Plus, Server, Share2, Shield, Sparkles, Trash2 } from "lucide-react";
 import { hubApi } from "../../api/client";
+import { useRealtimeEvents } from "../../api/realtime";
 import type { McpServerItem, PluginItem, SkillItem } from "../../api/types";
 import {
   Badge,
@@ -55,6 +56,15 @@ export function ExtensionsView() {
   useEffect(() => {
     reloadAll();
   }, []);
+
+  useRealtimeEvents((ev) => {
+    if (
+      ev.type === "reconnected" ||
+      (ev.type === "config.changed" && ev.payload.categories?.includes("extensions"))
+    ) {
+      reloadAll();
+    }
+  });
 
   const handleDeleteSkill = async (sk: SkillItem) => {
     const ok = await confirm({

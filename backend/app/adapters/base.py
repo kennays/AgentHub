@@ -123,6 +123,14 @@ class BaseAgentAdapter(ABC):
     def load_session(self, session_id: str) -> IRSession | None:
         """Load full normalized IRSession by session_id."""
 
+    def probe_session_fingerprints(self) -> dict[str, str] | None:
+        """Fast metadata-only stat probe returning `{session_id: fingerprint}` without parsing transcripts.
+
+        Returning `None` signals that incremental fingerprinting is not implemented for this vendor,
+        falling back cleanly to `load_all_sessions()`.
+        """
+        return None
+
     # --- Pillar 2: Cross-Vendor Migration (Write) ---
     @abstractmethod
     def write_migrated_session(

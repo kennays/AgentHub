@@ -78,8 +78,12 @@ export const hubApi = {
     return requestJson<SessionSummary[]>(`/api/sessions?${sp.toString()}`);
   },
 
-  getSession: (vendor: Vendor, sessionId: string) =>
-    requestJson<SessionDetail>(`/api/sessions/${vendor}/${encodeURIComponent(sessionId)}`),
+  getSession: (vendor: Vendor, sessionId: string, refresh = false) =>
+    requestJson<SessionDetail>(
+      `/api/sessions/${vendor}/${encodeURIComponent(sessionId)}${refresh ? "?refresh=true" : ""}`,
+    ),
+
+  eventsStreamUrl: () => `${API_BASE}/api/events/stream`,
 
   purgeSession: (vendor: Vendor, sessionId: string) =>
     requestJson<PurgeStats>(

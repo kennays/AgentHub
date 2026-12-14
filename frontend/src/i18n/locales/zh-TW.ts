@@ -39,6 +39,8 @@ export const zhTW: TranslationSchema = {
       mcp: "MCP {count}",
       diagnostics: "日誌與診斷",
       localFirst: "本機控制平面",
+      liveSyncOn: "即時同步",
+      liveSyncConnecting: "重新連線中",
     },
     errorBoundary: {
       title: "介面渲染發生例外（已自動記錄至本機日誌中心）",
@@ -70,6 +72,9 @@ export const zhTW: TranslationSchema = {
     globalScope: "全域",
     ok: "正常",
     error: "異常",
+    externalDiskUpdated: "偵測到外部檔案已在磁碟更新；為保護您未儲存的變更，未自動覆蓋目前編輯內容。",
+    reloadFromDisk: "載入最新磁碟內容",
+    keepCurrentEdit: "保留目前編輯",
   },
   sessions: {
     searchPlaceholder: "全文檢索對話內文、思考鏈、工具名稱或參數...",
@@ -122,6 +127,7 @@ export const zhTW: TranslationSchema = {
       extensionBadge: "廠商新版擴充區塊",
       compactionTitle: "上下文壓縮檢查點 (Compaction Checkpoint)",
       missingMedia: "來源用戶端暫存圖片已被系統清理：{name}",
+      newMessagesBtn: "有新訊息 ({count})",
     },
     migrate: {
       modalTitle: "跨平台全量上下文遷移",

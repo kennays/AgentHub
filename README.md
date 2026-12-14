@@ -78,8 +78,11 @@ Unified IR (统一会话中间表示: 消息 / 思考链 / 标准工具调用 / 
 | | `AGENTHUB_DEV_MODE` | `desktop` | 启动模式：`desktop`（原生窗口）\| `browser` \| `headless` |
 | | `AGENTHUB_BACKEND_RELOAD` | `true` | 修改后端 Python 代码保存时是否自动热重载 |
 | | `AGENTHUB_DEVTOOLS` | `false` | 原生桌面窗口启动时是否默认打开 WebView2 调试面板 |
-| **数据与索引** | `AGENTHUB_DATA_DIR` | `data` | 本地 FTS5 索引库（`agenthub.sqlite`）与 CAS 媒体存储目录 |
-| | `AGENTHUB_AUTO_INDEX_ON_STARTUP` | `true` | 服务启动后是否在后台自动扫描并建立三家会话索引 |
+| **数据与实时同步** | `AGENTHUB_DATA_DIR` | `data` | 本地 FTS5 索引库（`agenthub.sqlite`）与 CAS 媒体存储目录 |
+| | `AGENTHUB_AUTO_INDEX_ON_STARTUP` | `true` | 服务启动后是否在后台自动增量对账三家会话索引 |
+| | `AGENTHUB_REALTIME_WATCH` | `true` | 是否启用后台 `watchdog` 实时文件监听与 SSE 增量同步 |
+| | `AGENTHUB_WATCH_DEBOUNCE_MS` | `1200` | 流式写入静默防抖窗口（毫秒） |
+| | `AGENTHUB_WATCH_MAX_WAIT_MS` | `5000` | 连续流式输出期间的最大节流推送间隔（毫秒） |
 | **日志与诊断** | `AGENTHUB_LOG_LEVEL` | `INFO` | 初始日志级别：`DEBUG` \| `INFO` \| `WARNING` \| `ERROR` |
 | | `AGENTHUB_LOG_DIR` | `logs` | 结构化日志与守护进程日志落盘目录 |
 | | `AGENTHUB_LOG_CONSOLE` | `true` | 是否同时向终端输出格式化日志 |
@@ -163,7 +166,8 @@ AgentHub/
 │   │   │   └── antigravity/                # Antigravity: core / cli_surface / desktop_surface / config_store
 │   │   ├── db/hub_db.py                    # SQLite FTS5 全文检索索引库 + CAS 媒体资产元数据表
 │   │   ├── services/
-│   │   │   ├── hub_manager.py              # 核心业务编排与指令分发器
+│   │   │   ├── hub_manager.py              # 核心业务编排、指纹增量对账与指令分发器
+│   │   │   ├── realtime_sync.py            # watchdog 目录监听、防抖/节流合并、自写抑制与 SSE 广播总线
 │   │   │   ├── tool_translator.py          # 14 类标准工具名与参数跨平台双向互译器
 │   │   │   ├── media_store.py              # SHA-256 内容寻址图片去重存储与跨平台搬迁
 │   │   │   └── exporter.py                 # Markdown / IR JSON / 离线 ZIP 导出器

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -41,6 +42,11 @@ from app.platform.os_adapter import (
     WorkspacePathMapper,
     get_current_platform,
     get_or_create_device_id,
+)
+from app.services.realtime_sync import (
+    RealtimeEventBroker,
+    SelfWriteGuard,
+    VendorDirectoryWatcher,
 )
 from app.services.tool_translator import reload_tool_mapping_spec
 from app.vendors.registry import VendorPluginBundle, VendorRegistry
@@ -89,6 +95,12 @@ class HubManager:
             )
 
         self._logger = get_logger("hub")
+        self.event_broker = RealtimeEventBroker()
+        self.self_write_guard = SelfWriteGuard()
+        self.watcher: VendorDirectoryWatcher | None = None
+        self._index_lock = threading.RLock()
+        self._empty_fp_cache: dict[tuple[str, str], str] = {}
+        self.last_recycled_counts: dict[str, int] = {}
         self._register_commands()
         log_event(
             self._logger,
@@ -162,6 +174,23 @@ class HubManager:
         )
         return self.command_bus.dispatch(env)
 
+    def start_realtime_watcher(self, *, debounce_ms: int = 1200, max_wait_ms: int = 5000) -> None:
+        if self.watcher is not None and self.watcher.is_running:
+            return
+        self.watcher = VendorDirectoryWatcher(
+            self,
+            debounce_ms=debounce_ms,
+            max_wait_ms=max_wait_ms,
+        )
+        self.watcher.start()
+
+    def stop_realtime_watcher(self) -> None:
+        if self.watcher is not None:
+            self.watcher.stop()
+            self.watcher = None
+        else:
+            self.event_broker.close_all_streams()
+
     def get_system_status(self) -> dict[str, Any]:
         return {
             "os": self.platform.os_name,
@@ -175,6 +204,11 @@ class HubManager:
                 "codex_home": str(self.platform.codex_home()),
                 "claude_home": str(self.platform.claude_home()),
                 "gemini_home": str(self.platform.gemini_home()),
+            },
+            "realtime": {
+                "watching": bool(self.watcher and self.watcher.is_running),
+                "watched_roots": self.watcher.watched_roots if self.watcher else [],
+                "event_seq": self.event_broker.current_seq,
             },
             "path_mappings": self.db.list_path_mappings(),
             "media_store": self.db.media_store.get_stats(),
@@ -199,41 +233,226 @@ class HubManager:
     # Pillar 1: Sessions & FTS5 Indexing
     # =====================================================================
 
-    def reindex_all(self, vendors: list[Vendor] | None = None) -> dict[str, int]:
+    def reindex_all(self, vendors: list[Vendor] | None = None, *, force: bool = False) -> dict[str, int]:
         t0 = time.perf_counter()
         counts: dict[str, int] = {}
         recycled_counts: dict[str, int] = {}
         targets = vendors or self.registry.vendors()
-        for v in targets:
-            vt0 = time.perf_counter()
-            bundle = self.registry.get(v)
-            full_sessions = bundle.reader.load_all_sessions()
-            live_ids: set[str] = set()
-            for full in full_sessions:
-                live_ids.add(full.id)
-                self.db.upsert_session(full)
-            moved_to_recycle = self.db.reconcile_vendor_sessions(v, live_ids)
-            counts[v.value] = len(full_sessions)
-            recycled_counts[v.value] = moved_to_recycle
-            log_event(
-                self._logger,
-                logging.INFO,
-                f"完成 {v.value} 本地会话扫描，共索引 {len(full_sessions)} 条活跃会话（移入回收站 {moved_to_recycle} 条）",
-                event="index.vendor_completed",
-                vendor=v.value,
-                duration_ms=(time.perf_counter() - vt0) * 1000.0,
-                context={"indexed_count": len(full_sessions), "moved_to_recycle_bin": moved_to_recycle},
-            )
+
+        with self._index_lock:
+            for v in targets:
+                vt0 = time.perf_counter()
+                bundle = self.registry.get(v)
+                live_fps = None if force else bundle.reader.probe_session_fingerprints()
+                db_fps = {} if force else self.db.get_active_fingerprints(v)
+
+                parsed_count = 0
+                skipped_unchanged = 0
+
+                if live_fps is not None and db_fps:
+                    changed_ids = [
+                        sid
+                        for sid, fp in live_fps.items()
+                        if db_fps.get(sid) != fp and self._empty_fp_cache.get((v.value, sid)) != fp
+                    ]
+                    skipped_unchanged = max(0, len(live_fps) - len(changed_ids))
+
+                    if len(changed_ids) <= 8:
+                        for sid in changed_ids:
+                            fp = live_fps[sid]
+                            sess = bundle.reader.load_session(sid)
+                            if sess and sess.event_count > 0:
+                                self.db.upsert_session(sess, source_fingerprint=fp)
+                                self._empty_fp_cache.pop((v.value, sid), None)
+                                parsed_count += 1
+                            else:
+                                self._empty_fp_cache[(v.value, sid)] = fp
+                                self.db.recycle_single_session(v, sid)
+                        empty_ids = {sid for (vv, sid) in self._empty_fp_cache if vv == v.value}
+                        valid_live_ids = set(live_fps.keys()) - empty_ids
+                        moved_to_recycle = self.db.reconcile_vendor_sessions(v, valid_live_ids)
+                        counts[v.value] = len(self.db.get_active_fingerprints(v))
+                        recycled_counts[v.value] = moved_to_recycle
+                        log_event(
+                            self._logger,
+                            logging.INFO,
+                            f"完成 {v.value} 增量会话对账: 活跃 {counts[v.value]} 条（增量重解析 {parsed_count} 条，指纹跳过 {skipped_unchanged} 条，移入回收站 {moved_to_recycle} 条）",
+                            event="index.vendor_completed",
+                            vendor=v.value,
+                            duration_ms=(time.perf_counter() - vt0) * 1000.0,
+                            context={
+                                "indexed_count": counts[v.value],
+                                "parsed_count": parsed_count,
+                                "skipped_unchanged": skipped_unchanged,
+                                "moved_to_recycle_bin": moved_to_recycle,
+                            },
+                        )
+                        continue
+
+                # Cold start, forced full scan, or large batch change (>8 sessions): bulk pass
+                probe_map = live_fps if live_fps is not None else (bundle.reader.probe_session_fingerprints() or {})
+                full_sessions = bundle.reader.load_all_sessions()
+                live_ids: set[str] = set()
+                for full in full_sessions:
+                    live_ids.add(full.id)
+                    fp = probe_map.get(full.id, "")
+                    self.db.upsert_session(full, source_fingerprint=fp)
+                    self._empty_fp_cache.pop((v.value, full.id), None)
+                for sid, fp in probe_map.items():
+                    if sid not in live_ids:
+                        self._empty_fp_cache[(v.value, sid)] = fp
+                moved_to_recycle = self.db.reconcile_vendor_sessions(v, live_ids)
+                counts[v.value] = len(full_sessions)
+                recycled_counts[v.value] = moved_to_recycle
+                log_event(
+                    self._logger,
+                    logging.INFO,
+                    f"完成 {v.value} 本地会话扫描，共索引 {len(full_sessions)} 条活跃会话（移入回收站 {moved_to_recycle} 条）",
+                    event="index.vendor_completed",
+                    vendor=v.value,
+                    duration_ms=(time.perf_counter() - vt0) * 1000.0,
+                    context={"indexed_count": len(full_sessions), "moved_to_recycle_bin": moved_to_recycle},
+                )
+
         self.last_recycled_counts = recycled_counts
         log_event(
             self._logger,
             logging.INFO,
-            f"全量会话扫描与源端对账完成: active={counts}, moved_to_recycle_bin={recycled_counts}",
+            f"会话扫描与源端对账完成: active={counts}, moved_to_recycle_bin={recycled_counts}",
             event="index.all_completed",
             duration_ms=(time.perf_counter() - t0) * 1000.0,
             context={"counts": counts, "moved_to_recycle_bin": recycled_counts},
         )
+        self.event_broker.publish(
+            "index.completed",
+            {"counts": counts, "moved_to_recycle_bin": recycled_counts},
+        )
         return counts
+
+    def sync_single_session(self, vendor: Vendor, session_id: str) -> bool:
+        """Incremental O(1) single-session sync triggered by file watcher."""
+        with self._index_lock:
+            bundle = self.registry.get(vendor)
+            probe_map = bundle.reader.probe_session_fingerprints() or {}
+            fp = probe_map.get(session_id, "")
+            if fp:
+                db_fps = self.db.get_active_fingerprints(vendor)
+                if db_fps.get(session_id) == fp or self._empty_fp_cache.get((vendor.value, session_id)) == fp:
+                    return False
+
+            sess = bundle.reader.load_session(session_id)
+            if sess and sess.event_count > 0:
+                effective_fp = probe_map.get(sess.id, fp)
+                summary, changed = self.db.upsert_session(sess, source_fingerprint=effective_fp)
+                self._empty_fp_cache.pop((vendor.value, sess.id), None)
+                if changed:
+                    log_event(
+                        self._logger,
+                        logging.INFO,
+                        f"实时增量同步会话: {vendor.value}:{sess.id[:12]} ({sess.title[:36]})",
+                        event="realtime.session_upserted",
+                        vendor=vendor.value,
+                        context={"session_id": sess.id, "event_count": sess.event_count},
+                    )
+                    self.event_broker.publish(
+                        "session.upserted",
+                        {
+                            "vendor": vendor.value,
+                            "session_id": sess.id,
+                            "summary": summary.model_dump(),
+                        },
+                    )
+                return changed
+
+            if fp:
+                self._empty_fp_cache[(vendor.value, session_id)] = fp
+            recycled = self.db.recycle_single_session(vendor, session_id)
+            if recycled is not None:
+                log_event(
+                    self._logger,
+                    logging.INFO,
+                    f"检测到源端会话已删除，自动移入回收站: {vendor.value}:{session_id[:12]}",
+                    event="realtime.session_recycled",
+                    vendor=vendor.value,
+                    context={"session_id": session_id},
+                )
+                self.event_broker.publish(
+                    "session.recycled",
+                    {
+                        "vendor": vendor.value,
+                        "session_id": session_id,
+                        "summary": recycled.model_dump(),
+                    },
+                )
+                return True
+            return False
+
+    def sync_vendor_incremental(self, vendor: Vendor) -> int:
+        """Fast fingerprint-diff sync for shared catalog SQLite updates (Codex/Antigravity/Claude index)."""
+        with self._index_lock:
+            bundle = self.registry.get(vendor)
+            live_fps = bundle.reader.probe_session_fingerprints()
+            if live_fps is None:
+                self.reindex_all([vendor])
+                return 1
+
+            db_fps = self.db.get_active_fingerprints(vendor)
+            changed_ids = [
+                sid
+                for sid, fp in live_fps.items()
+                if db_fps.get(sid) != fp and self._empty_fp_cache.get((vendor.value, sid)) != fp
+            ]
+
+            mutations = 0
+            for sid in changed_ids:
+                fp = live_fps[sid]
+                sess = bundle.reader.load_session(sid)
+                if sess and sess.event_count > 0:
+                    summary, changed = self.db.upsert_session(sess, source_fingerprint=fp)
+                    self._empty_fp_cache.pop((vendor.value, sid), None)
+                    if changed:
+                        mutations += 1
+                        log_event(
+                            self._logger,
+                            logging.INFO,
+                            f"实时目录对账更新会话: {vendor.value}:{sess.id[:12]} ({sess.title[:36]})",
+                            event="realtime.session_upserted",
+                            vendor=vendor.value,
+                            context={"session_id": sess.id, "event_count": sess.event_count},
+                        )
+                        self.event_broker.publish(
+                            "session.upserted",
+                            {
+                                "vendor": vendor.value,
+                                "session_id": sess.id,
+                                "summary": summary.model_dump(),
+                            },
+                        )
+                else:
+                    self._empty_fp_cache[(vendor.value, sid)] = fp
+
+            empty_ids = {sid for (vv, sid) in self._empty_fp_cache if vv == vendor.value}
+            valid_live_ids = set(live_fps.keys()) - empty_ids
+            recycled_list = self.db.reconcile_vendor_sessions_detailed(vendor, valid_live_ids)
+            for rec_sum in recycled_list:
+                mutations += 1
+                log_event(
+                    self._logger,
+                    logging.INFO,
+                    f"实时目录对账检测到源端删除，移入回收站: {vendor.value}:{rec_sum.id[:12]}",
+                    event="realtime.session_recycled",
+                    vendor=vendor.value,
+                    context={"session_id": rec_sum.id},
+                )
+                self.event_broker.publish(
+                    "session.recycled",
+                    {
+                        "vendor": vendor.value,
+                        "session_id": rec_sum.id,
+                        "summary": rec_sum.model_dump(),
+                    },
+                )
+            return mutations
 
     def search_sessions(
         self,
@@ -257,9 +476,11 @@ class HubManager:
             cached = self.db.get_cached_session(vendor, session_id)
             if cached:
                 return cached
-        fresh = self.registry.get(vendor).reader.load_session(session_id)
+        bundle = self.registry.get(vendor)
+        fresh = bundle.reader.load_session(session_id)
         if fresh:
-            self.db.upsert_session(fresh)
+            probe_map = bundle.reader.probe_session_fingerprints() or {}
+            self.db.upsert_session(fresh, source_fingerprint=probe_map.get(fresh.id, ""))
             return fresh
         # Fallback to local Recycle Bin snapshot if source file was deleted in vendor client!
         return self.db.get_cached_session(vendor, session_id)
@@ -274,6 +495,11 @@ class HubManager:
             vendor=vendor.value,
             context={"session_id": session_id, **stats},
         )
+        if stats.get("purged_sessions", 0) > 0:
+            self.event_broker.publish(
+                "session.purged",
+                {"vendor": vendor.value, "session_id": session_id},
+            )
         return stats
 
     def empty_recycle_bin(self, vendor: Vendor | None = None) -> dict[str, int]:
@@ -286,6 +512,11 @@ class HubManager:
             vendor=vendor.value if vendor else "",
             context=stats,
         )
+        if stats.get("purged_sessions", 0) > 0:
+            self.event_broker.publish(
+                "recycle_bin.emptied",
+                {"vendor": vendor.value if vendor else "all", "purged_sessions": stats["purged_sessions"]},
+            )
         return stats
 
     # =====================================================================
@@ -345,6 +576,10 @@ class HubManager:
             },
         )
 
+        if target_home_override is None:
+            self.self_write_guard.suppress_scope("session_catalog", request.target_vendor.value, "")
+            self.self_write_guard.suppress_scope("session_single", request.target_vendor.value, "")
+
         target_bundle = self.registry.get(request.target_vendor)
         result = target_bundle.writer.write_migrated_session(
             source_sess,
@@ -354,9 +589,23 @@ class HubManager:
         self.db.record_migration(utc_now_iso(), result.model_dump())
 
         if target_home_override is None:
+            self.self_write_guard.suppress_path(result.target_path)
+            self.self_write_guard.suppress_scope("session_single", request.target_vendor.value, result.target_session_id)
             migrated_loaded = target_bundle.reader.load_session(result.target_session_id)
             if migrated_loaded:
-                self.db.upsert_session(migrated_loaded)
+                probe_map = target_bundle.reader.probe_session_fingerprints() or {}
+                mig_summary, _ = self.db.upsert_session(
+                    migrated_loaded,
+                    source_fingerprint=probe_map.get(migrated_loaded.id, ""),
+                )
+                self.event_broker.publish(
+                    "session.upserted",
+                    {
+                        "vendor": request.target_vendor.value,
+                        "session_id": migrated_loaded.id,
+                        "summary": mig_summary.model_dump(),
+                    },
+                )
 
         lvl = logging.WARNING if result.warnings else logging.INFO
         log_event(
@@ -395,6 +644,8 @@ class HubManager:
         return items
 
     def save_memory(self, vendor: Vendor, file_path: str, content: str) -> IRMemoryItem:
+        self.self_write_guard.suppress_path(file_path)
+        self.self_write_guard.suppress_scope("config", vendor.value, "memories")
         item = self.registry.get(vendor).memories.save_memory(file_path, content)
         log_event(
             self._logger,
@@ -404,9 +655,12 @@ class HubManager:
             vendor=vendor.value,
             context={"file_path": file_path, "size_bytes": item.size_bytes},
         )
+        self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["memories"]})
         return item
 
     def delete_memory(self, vendor: Vendor, file_path: str) -> bool:
+        self.self_write_guard.suppress_path(file_path)
+        self.self_write_guard.suppress_scope("config", vendor.value, "memories")
         ok = self.registry.get(vendor).memories.delete_memory(file_path)
         log_event(
             self._logger,
@@ -416,6 +670,8 @@ class HubManager:
             vendor=vendor.value,
             context={"file_path": file_path, "ok": ok},
         )
+        if ok:
+            self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["memories"]})
         return ok
 
     # =====================================================================
@@ -438,6 +694,8 @@ class HubManager:
         scope: str = "global",
         project_path: str = "",
     ) -> list[IRSkill]:
+        for v in target_vendors:
+            self.self_write_guard.suppress_scope("config", v.value, "extensions")
         saved = [
             self.registry.get(v).extensions.save_skill(name, content, scope=scope, project_path=project_path)
             for v in target_vendors
@@ -449,9 +707,13 @@ class HubManager:
             event="skill.distributed",
             context={"name": name, "targets": [v.value for v in target_vendors], "scope": scope},
         )
+        for v in target_vendors:
+            self.event_broker.publish("config.changed", {"vendor": v.value, "categories": ["extensions"]})
         return saved
 
     def delete_skill(self, vendor: Vendor, skill_md_path: str) -> bool:
+        self.self_write_guard.suppress_path(skill_md_path)
+        self.self_write_guard.suppress_scope("config", vendor.value, "extensions")
         ok = self.registry.get(vendor).extensions.delete_skill(skill_md_path)
         log_event(
             self._logger,
@@ -461,6 +723,8 @@ class HubManager:
             vendor=vendor.value,
             context={"path": skill_md_path, "ok": ok},
         )
+        if ok:
+            self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["extensions"]})
         return ok
 
     def list_all_plugins(self, vendor: Vendor | None = None) -> list[IRPlugin]:
@@ -471,6 +735,7 @@ class HubManager:
         return out
 
     def toggle_plugin(self, vendor: Vendor, plugin_name: str, enabled: bool) -> bool:
+        self.self_write_guard.suppress_scope("config", vendor.value, "extensions")
         ok = self.registry.get(vendor).extensions.toggle_plugin(plugin_name, enabled)
         log_event(
             self._logger,
@@ -480,6 +745,8 @@ class HubManager:
             vendor=vendor.value,
             context={"plugin": plugin_name, "enabled": enabled, "ok": ok},
         )
+        if ok:
+            self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["extensions"]})
         return ok
 
     def list_all_mcp_servers(self, vendor: Vendor | None = None) -> list[IRMcpServer]:
@@ -490,6 +757,8 @@ class HubManager:
         return out
 
     def distribute_mcp_server(self, name: str, config: dict[str, Any], target_vendors: list[Vendor]) -> list[IRMcpServer]:
+        for v in target_vendors:
+            self.self_write_guard.suppress_scope("config", v.value, "extensions")
         saved = [self.registry.get(v).extensions.upsert_mcp_server(name, config) for v in target_vendors]
         log_event(
             self._logger,
@@ -498,9 +767,12 @@ class HubManager:
             event="mcp.distributed",
             context={"name": name, "targets": [v.value for v in target_vendors], "config": config},
         )
+        for v in target_vendors:
+            self.event_broker.publish("config.changed", {"vendor": v.value, "categories": ["extensions"]})
         return saved
 
     def delete_mcp_server(self, vendor: Vendor, name: str) -> bool:
+        self.self_write_guard.suppress_scope("config", vendor.value, "extensions")
         ok = self.registry.get(vendor).extensions.delete_mcp_server(name)
         log_event(
             self._logger,
@@ -510,6 +782,8 @@ class HubManager:
             vendor=vendor.value,
             context={"name": name, "ok": ok},
         )
+        if ok:
+            self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["extensions"]})
         return ok
 
     # =====================================================================
@@ -520,6 +794,8 @@ class HubManager:
         return {v.value: self.registry.get(v).preferences.get_preferences() for v in self.registry.vendors()}
 
     def update_vendor_preferences(self, vendor: Vendor, updates: dict[str, Any]) -> IRVendorPreferences:
+        self.self_write_guard.suppress_scope("config", vendor.value, "preferences")
+        self.self_write_guard.suppress_scope("config", vendor.value, "memories")
         res = self.registry.get(vendor).preferences.update_preferences(updates)
         log_event(
             self._logger,
@@ -529,9 +805,14 @@ class HubManager:
             vendor=vendor.value,
             context={"updated_fields": sorted(updates.keys())},
         )
+        cats = ["preferences", "memories"] if "instructions_content" in updates else ["preferences"]
+        self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": cats})
         return res
 
     def broadcast_global_instructions(self, content: str, target_vendors: list[Vendor]) -> dict[str, IRVendorPreferences]:
+        for v in target_vendors:
+            self.self_write_guard.suppress_scope("config", v.value, "preferences")
+            self.self_write_guard.suppress_scope("config", v.value, "memories")
         res = {
             v.value: self.registry.get(v).preferences.update_preferences({"instructions_content": content})
             for v in target_vendors
@@ -543,4 +824,9 @@ class HubManager:
             event="preferences.instructions_broadcast",
             context={"targets": [v.value for v in target_vendors], "char_len": len(content)},
         )
+        for v in target_vendors:
+            self.event_broker.publish(
+                "config.changed",
+                {"vendor": v.value, "categories": ["preferences", "memories"]},
+            )
         return res

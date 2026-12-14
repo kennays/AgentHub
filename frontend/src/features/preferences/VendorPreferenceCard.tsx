@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Save } from "lucide-react";
+import { RefreshCw, Save } from "lucide-react";
 import { hubApi } from "../../api/client";
 import type { VendorPreferences } from "../../api/types";
 import { Badge, Button, useToast, VendorBadge } from "../../components/ui";
@@ -16,34 +16,60 @@ export function VendorPreferenceCard({
   const { t, fmt } = useI18n();
   const toast = useToast();
 
+  const [baseline, setBaseline] = useState<VendorPreferences>(pref);
+  const [externalPref, setExternalPref] = useState<VendorPreferences | null>(null);
   const [model, setModel] = useState(pref.model || "");
   const [effort, setEffort] = useState(pref.reasoning_effort || "");
   const [sandbox, setSandbox] = useState(pref.sandbox_mode || "");
   const [approval, setApproval] = useState(pref.approval_policy || "");
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    setModel(pref.model || "");
-    setEffort(pref.reasoning_effort || "");
-    setSandbox(pref.sandbox_mode || "");
-    setApproval(pref.approval_policy || "");
-  }, [pref]);
-
   const isDirty =
-    model !== (pref.model || "") ||
-    effort !== (pref.reasoning_effort || "") ||
-    sandbox !== (pref.sandbox_mode || "") ||
-    approval !== (pref.approval_policy || "");
+    model !== (baseline.model || "") ||
+    effort !== (baseline.reasoning_effort || "") ||
+    sandbox !== (baseline.sandbox_mode || "") ||
+    approval !== (baseline.approval_policy || "");
+
+  const applyFromDisk = (next: VendorPreferences) => {
+    setBaseline(next);
+    setModel(next.model || "");
+    setEffort(next.reasoning_effort || "");
+    setSandbox(next.sandbox_mode || "");
+    setApproval(next.approval_policy || "");
+    setExternalPref(null);
+  };
+
+  useEffect(() => {
+    const diskChanged =
+      (pref.model || "") !== (baseline.model || "") ||
+      (pref.reasoning_effort || "") !== (baseline.reasoning_effort || "") ||
+      (pref.sandbox_mode || "") !== (baseline.sandbox_mode || "") ||
+      (pref.approval_policy || "") !== (baseline.approval_policy || "");
+
+    if (!diskChanged) return;
+    const matchesCurrentDraft =
+      (pref.model || "") === model &&
+      (pref.reasoning_effort || "") === effort &&
+      (pref.sandbox_mode || "") === sandbox &&
+      (pref.approval_policy || "") === approval;
+
+    if (!isDirty || matchesCurrentDraft) {
+      applyFromDisk(pref);
+    } else {
+      setExternalPref(pref);
+    }
+  }, [pref]);
 
   const handleSave = async () => {
     setBusy(true);
     try {
-      await hubApi.updateVendorPreferences(pref.vendor, {
+      const updated = await hubApi.updateVendorPreferences(pref.vendor, {
         model,
         reasoning_effort: effort,
         sandbox_mode: sandbox,
         approval_policy: approval,
       });
+      applyFromDisk(updated);
       toast.success(
         fmt(t.preferences.vendorCard.savedToast, {
           vendor: getVendorMeta(pref.vendor).name,
@@ -78,6 +104,18 @@ export function VendorPreferenceCard({
       <code style={{ fontSize: 11, color: "var(--text-tertiary)", wordBreak: "break-all" }}>
         {pref.config_path}
       </code>
+
+      {externalPref && (
+        <div
+          className="ui-callout ui-callout-warning"
+          style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, fontSize: 11.5 }}
+        >
+          <span>{t.common.externalDiskUpdated}</span>
+          <Button size="sm" icon={<RefreshCw size={11} />} onClick={() => applyFromDisk(externalPref)}>
+            {t.common.reloadFromDisk}
+          </Button>
+        </div>
+      )}
 
       <div className="ui-field">
         <label className="ui-field-label">{t.preferences.vendorCard.defaultModel}</label>

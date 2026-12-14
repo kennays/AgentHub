@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
-import { Globe, Loader2, Radio, SlidersHorizontal } from "lucide-react";
+import { AlertTriangle, Globe, Loader2, Radio, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { hubApi } from "../../api/client";
+import { useRealtimeEvents } from "../../api/realtime";
 import type { Vendor, VendorPreferences } from "../../api/types";
 import { Button, useToast, VendorTargetPicker } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -13,19 +14,27 @@ export function PreferencesView() {
 
   const [prefs, setPrefs] = useState<Record<Vendor, VendorPreferences> | null>(null);
   const [globalInstr, setGlobalInstr] = useState<string>("");
+  const [baselineInstr, setBaselineInstr] = useState<string>("");
+  const [externalInstr, setExternalInstr] = useState<string | null>(null);
   const [targets, setTargets] = useState<Vendor[]>([...KNOWN_VENDORS]);
   const [broadcasting, setBroadcasting] = useState<boolean>(false);
+
+  const isInstrDirty = globalInstr !== baselineInstr;
+
+  const extractDiskInstr = (data: Record<Vendor, VendorPreferences>): string =>
+    data.codex?.instructions_content ||
+    data.claude?.instructions_content ||
+    data.antigravity?.instructions_content ||
+    "";
 
   const reload = async () => {
     try {
       const data = await hubApi.getPreferences();
       setPrefs(data);
-      setGlobalInstr(
-        data.codex?.instructions_content ||
-          data.claude?.instructions_content ||
-          data.antigravity?.instructions_content ||
-          "",
-      );
+      const diskInstr = extractDiskInstr(data);
+      setGlobalInstr(diskInstr);
+      setBaselineInstr(diskInstr);
+      setExternalInstr(null);
     } catch (e: unknown) {
       toast.error((e as Error).message);
     }
@@ -34,6 +43,31 @@ export function PreferencesView() {
   useEffect(() => {
     reload();
   }, []);
+
+  useRealtimeEvents((ev) => {
+    if (
+      ev.type !== "reconnected" &&
+      !(ev.type === "config.changed" && ev.payload.categories?.includes("preferences"))
+    ) {
+      return;
+    }
+    hubApi
+      .getPreferences()
+      .then((data) => {
+        setPrefs(data);
+        const diskInstr = extractDiskInstr(data);
+        if (diskInstr !== baselineInstr) {
+          if (!isInstrDirty || diskInstr === globalInstr) {
+            setGlobalInstr(diskInstr);
+            setBaselineInstr(diskInstr);
+            setExternalInstr(null);
+          } else {
+            setExternalInstr(diskInstr);
+          }
+        }
+      })
+      .catch(() => {});
+  });
 
   const byteCount = useMemo(() => new TextEncoder().encode(globalInstr).length, [globalInstr]);
 
@@ -104,6 +138,34 @@ export function PreferencesView() {
               <label className="ui-field-label">{t.preferences.broadcast.targetsLabel}</label>
               <VendorTargetPicker selected={targets} onChange={setTargets} />
             </div>
+
+            {externalInstr !== null && (
+              <div
+                className="ui-callout ui-callout-warning"
+                style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  <AlertTriangle size={14} color="var(--warning-text)" style={{ flexShrink: 0 }} />
+                  <span>{t.common.externalDiskUpdated}</span>
+                </span>
+                <span style={{ display: "inline-flex", gap: 8, flexShrink: 0 }}>
+                  <Button
+                    size="sm"
+                    icon={<RefreshCw size={12} />}
+                    onClick={() => {
+                      setGlobalInstr(externalInstr);
+                      setBaselineInstr(externalInstr);
+                      setExternalInstr(null);
+                    }}
+                  >
+                    {t.common.reloadFromDisk}
+                  </Button>
+                  <Button size="sm" variant="secondary" onClick={() => setExternalInstr(null)}>
+                    {t.common.keepCurrentEdit}
+                  </Button>
+                </span>
+              </div>
+            )}
 
             <div className="ui-field">
               <textarea

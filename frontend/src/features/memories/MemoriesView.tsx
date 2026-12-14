@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { BookOpen, Code2, Eye, Lock, Save, Trash2 } from "lucide-react";
+import { AlertTriangle, BookOpen, Code2, Eye, Lock, RefreshCw, Save, Trash2 } from "lucide-react";
 import { hubApi } from "../../api/client";
+import { useRealtimeEvents } from "../../api/realtime";
 import type { MemoryItem } from "../../api/types";
 import { MarkdownRenderer } from "../../components/MarkdownRenderer";
 import {
@@ -29,15 +30,50 @@ export function MemoriesView() {
   const [editorMode, setEditorMode] = useState<"edit" | "preview">("edit");
   const [saving, setSaving] = useState<boolean>(false);
   const [createOpen, setCreateOpen] = useState<boolean>(false);
+  const [externalDiskItem, setExternalDiskItem] = useState<MemoryItem | null>(null);
+
+  const isDirty = Boolean(selected && draft !== selected.content);
 
   const reload = async () => {
     const list = await hubApi.listMemories(vendor);
     setItems(list);
+    return list;
   };
 
   useEffect(() => {
     reload().catch((e: Error) => toast.error(e.message));
   }, [vendor]);
+
+  useRealtimeEvents((ev) => {
+    const isMemEvent =
+      ev.type === "reconnected" ||
+      (ev.type === "config.changed" && ev.payload.categories?.includes("memories"));
+    if (!isMemEvent) return;
+
+    reload()
+      .then((list) => {
+        if (!selected) return;
+        const fresh = list.find((m) => m.file_path === selected.file_path);
+        if (!fresh) {
+          if (!isDirty) {
+            setSelected(null);
+            setDraft("");
+            setExternalDiskItem(null);
+          }
+          return;
+        }
+        if (fresh.content !== selected.content) {
+          if (!isDirty || fresh.content === draft) {
+            setSelected(fresh);
+            setDraft(fresh.content);
+            setExternalDiskItem(null);
+          } else {
+            setExternalDiskItem(fresh);
+          }
+        }
+      })
+      .catch(() => {});
+  });
 
   const filtered = items.filter(
     (m) =>
@@ -47,8 +83,6 @@ export function MemoriesView() {
       m.project_path.toLowerCase().includes(filter.toLowerCase()),
   );
 
-  const isDirty = Boolean(selected && draft !== selected.content);
-
   const handleSave = async () => {
     if (!selected || !selected.writable) return;
     setSaving(true);
@@ -56,6 +90,7 @@ export function MemoriesView() {
       const saved = await hubApi.saveMemory(selected.vendor, selected.file_path, draft);
       setSelected(saved);
       setDraft(saved.content);
+      setExternalDiskItem(null);
       toast.success(t.memories.savedToast);
       await reload();
     } catch (e: unknown) {
@@ -97,6 +132,7 @@ export function MemoriesView() {
         onSelect={(m) => {
           setSelected(m);
           setDraft(m.content);
+          setExternalDiskItem(null);
           if (!m.writable) setEditorMode("preview");
         }}
         onOpenCreate={() => setCreateOpen(true)}
@@ -163,6 +199,36 @@ export function MemoriesView() {
                 <div className="ui-callout ui-callout-warning">
                   <Lock size={14} color="var(--warning-text)" style={{ flexShrink: 0, marginTop: 2 }} />
                   <span>{t.memories.readOnlyBanner}</span>
+                </div>
+              </div>
+            )}
+
+            {externalDiskItem && (
+              <div style={{ padding: "12px 20px 0" }}>
+                <div
+                  className="ui-callout ui-callout-warning"
+                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                    <AlertTriangle size={14} color="var(--warning-text)" style={{ flexShrink: 0 }} />
+                    <span>{t.common.externalDiskUpdated}</span>
+                  </span>
+                  <span style={{ display: "inline-flex", gap: 8, flexShrink: 0 }}>
+                    <Button
+                      size="sm"
+                      icon={<RefreshCw size={12} />}
+                      onClick={() => {
+                        setSelected(externalDiskItem);
+                        setDraft(externalDiskItem.content);
+                        setExternalDiskItem(null);
+                      }}
+                    >
+                      {t.common.reloadFromDisk}
+                    </Button>
+                    <Button size="sm" variant="secondary" onClick={() => setExternalDiskItem(null)}>
+                      {t.common.keepCurrentEdit}
+                    </Button>
+                  </span>
                 </div>
               </div>
             )}

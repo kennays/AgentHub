@@ -275,6 +275,11 @@ export interface SystemStatus {
   cloud_sync_connected: boolean;
   registered_vendors: string[];
   detected_paths: Record<string, string>;
+  realtime?: {
+    watching: boolean;
+    watched_roots: string[];
+    event_seq: number;
+  };
   path_mappings: Array<{ id?: number; label: string; remote_prefix: string; local_prefix: string }>;
   recent_commands: Array<{ command_id: string; action: string; origin: string; requested_at: string; status: string }>;
   logging?: LogStats;
@@ -315,4 +320,31 @@ export interface LogEntry {
 export interface LogQueryResponse {
   stats: LogStats;
   entries: LogEntry[];
+}
+
+export type RealtimeEventType =
+  | "connected"
+  | "reconnected"
+  | "session.upserted"
+  | "session.recycled"
+  | "session.purged"
+  | "recycle_bin.emptied"
+  | "index.completed"
+  | "config.changed";
+
+export interface RealtimeEventEnvelope {
+  seq: number;
+  type: RealtimeEventType;
+  timestamp?: string;
+  payload: {
+    vendor?: Vendor | string;
+    session_id?: string;
+    summary?: SessionSummary;
+    categories?: Array<"memories" | "extensions" | "preferences">;
+    counts?: Record<string, number>;
+    moved_to_recycle_bin?: Record<string, number>;
+    purged_sessions?: number;
+    watching?: boolean;
+    watched_roots?: string[];
+  };
 }

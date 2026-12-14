@@ -24,6 +24,7 @@ def _isolate_agenthub_logs_and_data(
     monkeypatch.setenv("AGENTHUB_LOG_DIR", str(sandbox_logs))
     monkeypatch.setenv("AGENTHUB_DATA_DIR", str(sandbox_data))
     monkeypatch.setenv("AGENTHUB_AUTO_INDEX_ON_STARTUP", "0")
+    monkeypatch.setenv("AGENTHUB_REALTIME_WATCH", "0")
     monkeypatch.setenv("AGENTHUB_LOG_CONSOLE", "0")
 
     setup_logging(log_dir=sandbox_logs, force_reconfigure=True)

@@ -39,6 +39,8 @@ export const jaJP: TranslationSchema = {
       mcp: "MCP {count}",
       diagnostics: "ログ・診断",
       localFirst: "ローカル制御プレーン",
+      liveSyncOn: "リアルタイム同期",
+      liveSyncConnecting: "再接続中",
     },
     errorBoundary: {
       title: "画面描画中に例外が発生しました（ローカル診断ログに自動記録済み）",
@@ -70,6 +72,9 @@ export const jaJP: TranslationSchema = {
     globalScope: "グローバル",
     ok: "OK",
     error: "エラー",
+    externalDiskUpdated: "外部でファイルが更新されました。未保存の編集を保護するため自動上書きを保留しています。",
+    reloadFromDisk: "最新ファイルを読み込む",
+    keepCurrentEdit: "現在の編集を維持",
   },
   sessions: {
     searchPlaceholder: "会話本文・思考プロセス・ツール名や引数を全文検索...",
@@ -123,6 +128,7 @@ export const jaJP: TranslationSchema = {
       extensionBadge: "ベンダー拡張ブロック",
       compactionTitle: "コンテキスト圧縮境界 (Compaction Checkpoint)",
       missingMedia: "元クライアントの一時画像はOSにより削除済みです：{name}",
+      newMessagesBtn: "新着メッセージ ({count})",
     },
     migrate: {
       modalTitle: "クロスプラットフォーム・コンテキスト移行",

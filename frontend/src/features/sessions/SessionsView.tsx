@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2, MessageSquare } from "lucide-react";
 import { hubApi } from "../../api/client";
+import { useRealtimeEvents } from "../../api/realtime";
 import type { SessionDetail, SessionSummary } from "../../api/types";
 import { EmptyState, useConfirm, useToast } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
@@ -38,15 +39,66 @@ export function SessionsView({
   const [showTools, setShowTools] = useState<boolean>(true);
   const [migOpen, setMigOpen] = useState<boolean>(false);
 
+  const matchesActiveFilters = useCallback(
+    (item: SessionSummary): boolean => {
+      if (scope === "recycle_bin") {
+        if (!item.is_source_deleted) return false;
+      } else if (item.is_source_deleted) {
+        return false;
+      }
+      if (vendor !== "all" && item.vendor !== vendor) return false;
+      if (project && item.project_name !== project) return false;
+      if (scope !== "recycle_bin" && !includeSubagents && item.is_subagent) return false;
+      return true;
+    },
+    [vendor, project, includeSubagents, scope],
+  );
+
+  const sortSessionRows = useCallback(
+    (rows: SessionSummary[]): SessionSummary[] => {
+      const copy = [...rows];
+      if (scope === "recycle_bin") {
+        copy.sort((a, b) =>
+          String(b.source_deleted_at || b.updated_at || "").localeCompare(
+            String(a.source_deleted_at || a.updated_at || ""),
+          ),
+        );
+      } else {
+        copy.sort((a, b) =>
+          String(b.updated_at || b.created_at || "").localeCompare(
+            String(a.updated_at || a.created_at || ""),
+          ),
+        );
+      }
+      return copy;
+    },
+    [scope],
+  );
+
+  const fetchListSilently = useCallback(() => {
+    hubApi
+      .listSessions({ vendor, project, q: query, include_subagents: includeSubagents, scope })
+      .then((rows) => {
+        setSessions(rows);
+      })
+      .catch(() => {});
+  }, [vendor, project, query, includeSubagents, scope]);
+
+  const refreshSelectedSilently = useCallback((v: SessionSummary["vendor"], sid: string) => {
+    hubApi
+      .getSession(v, sid)
+      .then((detail) => {
+        setSelected((prev) => (prev && prev.vendor === v && prev.id === sid ? detail : prev));
+      })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     const timer = window.setTimeout(() => {
       hubApi
         .listSessions({ vendor, project, q: query, include_subagents: includeSubagents, scope })
         .then((rows) => {
           setSessions(rows);
-          if (selected && !rows.some((r) => r.vendor === selected.vendor && r.id === selected.id)) {
-            setSelected(null);
-          }
         })
         .catch((err: Error) =>
           toast.error(fmt(t.sessions.loadListFailed, { error: err.message })),
@@ -54,6 +106,94 @@ export function SessionsView({
     }, 150);
     return () => window.clearTimeout(timer);
   }, [vendor, project, query, includeSubagents, scope, refreshTrigger]);
+
+  const searchSyncTimerRef = useRef<number | null>(null);
+  useRealtimeEvents((ev) => {
+    if (ev.type === "session.upserted") {
+      const upSummary = ev.payload.summary;
+      const evVendor = (ev.payload.vendor || upSummary?.vendor) as SessionSummary["vendor"] | undefined;
+      const evSid = ev.payload.session_id || upSummary?.id;
+
+      if (query.trim()) {
+        if (searchSyncTimerRef.current !== null) window.clearTimeout(searchSyncTimerRef.current);
+        searchSyncTimerRef.current = window.setTimeout(fetchListSilently, 280);
+      } else if (upSummary) {
+        setSessions((prev) => {
+          const without = prev.filter((r) => !(r.vendor === upSummary.vendor && r.id === upSummary.id));
+          if (!matchesActiveFilters(upSummary)) {
+            return without;
+          }
+          return sortSessionRows([upSummary, ...without]);
+        });
+      } else {
+        fetchListSilently();
+      }
+
+      if (selected && evVendor && evSid && selected.vendor === evVendor && selected.id === evSid) {
+        refreshSelectedSilently(evVendor, evSid);
+      }
+      return;
+    }
+
+    if (ev.type === "session.recycled") {
+      const recSummary = ev.payload.summary;
+      const evVendor = (ev.payload.vendor || recSummary?.vendor) as SessionSummary["vendor"] | undefined;
+      const evSid = ev.payload.session_id || recSummary?.id;
+      if (!evVendor || !evSid) return;
+
+      setSessions((prev) => {
+        const without = prev.filter((r) => !(r.vendor === evVendor && r.id === evSid));
+        if (recSummary && matchesActiveFilters(recSummary)) {
+          return sortSessionRows([recSummary, ...without]);
+        }
+        return without;
+      });
+
+      // Keep open session readable on screen with its Recycle Bin snapshot banner instead of blanking out!
+      if (selected && selected.vendor === evVendor && selected.id === evSid) {
+        setSelected((prev) =>
+          prev
+            ? {
+                ...prev,
+                is_source_deleted: true,
+                source_deleted_at: recSummary?.source_deleted_at || new Date().toISOString(),
+              }
+            : prev,
+        );
+      }
+      return;
+    }
+
+    if (ev.type === "session.purged") {
+      const evVendor = ev.payload.vendor;
+      const evSid = ev.payload.session_id;
+      setSessions((prev) => prev.filter((r) => !(r.vendor === evVendor && r.id === evSid)));
+      if (selected && selected.vendor === evVendor && selected.id === evSid) {
+        setSelected(null);
+      }
+      return;
+    }
+
+    if (ev.type === "recycle_bin.emptied") {
+      if (scope === "recycle_bin") {
+        fetchListSilently();
+      }
+      if (selected?.is_source_deleted) {
+        const targetV = ev.payload.vendor;
+        if (!targetV || targetV === "all" || targetV === selected.vendor) {
+          setSelected(null);
+        }
+      }
+      return;
+    }
+
+    if (ev.type === "index.completed" || ev.type === "reconnected") {
+      fetchListSilently();
+      if (selected) {
+        refreshSelectedSilently(selected.vendor, selected.id);
+      }
+    }
+  });
 
   const handlePurgeCurrentSession = async () => {
     if (!selected) return;
@@ -159,6 +299,7 @@ export function SessionsView({
               onPurgeSession={handlePurgeCurrentSession}
             />
             <SessionTimeline
+              sessionKey={`${selected.vendor}:${selected.id}`}
               events={selected.events}
               showThinking={showThinking}
               showTools={showTools}

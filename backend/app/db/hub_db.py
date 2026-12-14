@@ -64,6 +64,7 @@ class HubDatabase:
                     source_deleted INTEGER NOT NULL DEFAULT 0,
                     source_deleted_at TEXT,
                     tombstone INTEGER NOT NULL DEFAULT 0,
+                    source_fingerprint TEXT NOT NULL DEFAULT '',
                     summary_json TEXT NOT NULL,
                     full_json TEXT
                 );
@@ -129,6 +130,7 @@ class HubDatabase:
                 ("source_deleted", "INTEGER NOT NULL DEFAULT 0"),
                 ("source_deleted_at", "TEXT"),
                 ("tombstone", "INTEGER NOT NULL DEFAULT 0"),
+                ("source_fingerprint", "TEXT NOT NULL DEFAULT ''"),
             ]:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_ddl}")
@@ -203,7 +205,25 @@ class HubDatabase:
             finally:
                 conn.close()
 
-    def upsert_session(self, session: IRSession) -> None:
+    def get_active_fingerprints(self, vendor: Vendor) -> dict[str, str]:
+        """Return `{session_id: source_fingerprint}` for active local sessions that already have cached full_json."""
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, source_fingerprint
+                FROM sessions
+                WHERE vendor = ?
+                  AND tombstone = 0
+                  AND source_deleted = 0
+                  AND source_fingerprint != ''
+                  AND full_json IS NOT NULL
+                  AND (device_id = ? OR device_id = '')
+                """,
+                (vendor.value, self.device_id),
+            ).fetchall()
+            return {str(r["id"]): str(r["source_fingerprint"]) for r in rows}
+
+    def upsert_session(self, session: IRSession, *, source_fingerprint: str = "") -> tuple[IRSessionSummary, bool]:
         pending_assets: list[dict[str, Any]] = []
         self.media_store.ingest_session(session, on_registered=pending_assets.append)
 
@@ -233,17 +253,27 @@ class HubDatabase:
             for asset_meta in pending_assets:
                 self._upsert_media_asset_Unlocked(conn, asset_meta)
             prev = conn.execute(
-                "SELECT content_hash, sync_revision, source_deleted, tombstone FROM sessions WHERE key = ?",
+                "SELECT content_hash, sync_revision, source_deleted, tombstone, source_fingerprint FROM sessions WHERE key = ?",
                 (key,),
             ).fetchone()
             was_inactive = bool(prev and (prev["source_deleted"] or prev["tombstone"]))
+            is_unchanged = bool(prev and prev["content_hash"] == chash and not was_inactive)
             rev = (
                 int(prev["sync_revision"])
-                if (prev and prev["content_hash"] == chash and not was_inactive)
+                if is_unchanged
                 else (int(prev["sync_revision"]) + 1 if prev else 1)
             )
             session.sync_revision = rev
             summary.sync_revision = rev
+            effective_fp = source_fingerprint or (str(prev["source_fingerprint"]) if prev else "")
+
+            if is_unchanged:
+                if source_fingerprint and str(prev["source_fingerprint"] or "") != source_fingerprint:
+                    conn.execute(
+                        "UPDATE sessions SET source_fingerprint = ? WHERE key = ?",
+                        (source_fingerprint, key),
+                    )
+                return summary, False
 
             conn.execute(
                 """
@@ -253,8 +283,8 @@ class HubDatabase:
                     thinking_count, compaction_count, extension_count, has_media, is_subagent,
                     parent_session_id, source_path, storage_channel, snippet,
                     device_id, sync_revision, content_hash, source_deleted, source_deleted_at,
-                    tombstone, summary_json, full_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,0,?,?)
+                    tombstone, source_fingerprint, summary_json, full_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,0,?,?,?)
                 ON CONFLICT(key) DO UPDATE SET
                     title=excluded.title,
                     project_path=excluded.project_path,
@@ -281,6 +311,7 @@ class HubDatabase:
                     source_deleted=0,
                     source_deleted_at=NULL,
                     tombstone=0,
+                    source_fingerprint=excluded.source_fingerprint,
                     summary_json=excluded.summary_json,
                     full_json=excluded.full_json
                 """,
@@ -310,6 +341,7 @@ class HubDatabase:
                     session.device_id,
                     rev,
                     chash,
+                    effective_fp,
                     summary.model_dump_json(),
                     session.model_dump_json(),
                 ),
@@ -320,16 +352,76 @@ class HubDatabase:
                 "VALUES (?,?,?,?,?,?,?)",
                 (key, session.vendor.value, session.title, session.project_path, msgs_txt, think_txt, tools_txt),
             )
+            return summary, True
 
-    def reconcile_vendor_sessions(self, vendor: Vendor, live_session_ids: set[str]) -> int:
-        """Move local sessions missing from the vendor's live scan into the Recycle Bin (`source_deleted=1`).
+    def _mark_row_recycled_Unlocked(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        deleted_at: str,
+    ) -> IRSessionSummary | None:
+        next_rev = int(row["sync_revision"] or 0) + 1
+        updated_summary = row["summary_json"]
+        updated_full = row["full_json"]
+        parsed_summary: IRSessionSummary | None = None
+        try:
+            s_obj = json.loads(updated_summary)
+            s_obj["is_source_deleted"] = True
+            s_obj["source_deleted_at"] = deleted_at
+            s_obj["sync_revision"] = next_rev
+            updated_summary = json.dumps(s_obj, ensure_ascii=False)
+            parsed_summary = IRSessionSummary.model_validate(s_obj)
+        except Exception:
+            pass
+        if updated_full:
+            try:
+                f_obj = json.loads(updated_full)
+                f_obj["is_source_deleted"] = True
+                f_obj["source_deleted_at"] = deleted_at
+                f_obj["sync_revision"] = next_rev
+                updated_full = json.dumps(f_obj, ensure_ascii=False)
+            except Exception:
+                pass
 
-        Multi-device / Cloud Sync safety guard:
-        Strictly scopes reconciliation to rows belonging to `self.device_id` (or legacy empty `device_id`),
-        never touching sessions synced from other computers (`device_id != self.device_id`).
-        """
+        conn.execute(
+            """
+            UPDATE sessions
+            SET source_deleted = 1,
+                source_deleted_at = ?,
+                sync_revision = ?,
+                source_fingerprint = '',
+                summary_json = ?,
+                full_json = ?
+            WHERE key = ?
+            """,
+            (deleted_at, next_rev, updated_summary, updated_full, row["key"]),
+        )
+        return parsed_summary
+
+    def recycle_single_session(self, vendor: Vendor, session_id: str) -> IRSessionSummary | None:
+        """Move a single local active session into the Recycle Bin when its source file disappears."""
+        key = f"{vendor.value}:{session_id}"
         deleted_at = utc_now_iso()
-        moved_count = 0
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT key, id, sync_revision, summary_json, full_json
+                FROM sessions
+                WHERE key = ?
+                  AND tombstone = 0
+                  AND source_deleted = 0
+                  AND (device_id = ? OR device_id = '')
+                """,
+                (key, self.device_id),
+            ).fetchone()
+            if not row:
+                return None
+            return self._mark_row_recycled_Unlocked(conn, row, deleted_at)
+
+    def reconcile_vendor_sessions_detailed(self, vendor: Vendor, live_session_ids: set[str]) -> list[IRSessionSummary]:
+        """Move local sessions missing from the vendor's live scan into the Recycle Bin and return recycled summaries."""
+        deleted_at = utc_now_iso()
+        recycled: list[IRSessionSummary] = []
         with self._lock, self._connect() as conn:
             rows = conn.execute(
                 """
@@ -346,41 +438,19 @@ class HubDatabase:
             for r in rows:
                 if r["id"] in live_session_ids:
                     continue
-                next_rev = int(r["sync_revision"] or 0) + 1
-                updated_summary = r["summary_json"]
-                updated_full = r["full_json"]
-                try:
-                    s_obj = json.loads(updated_summary)
-                    s_obj["is_source_deleted"] = True
-                    s_obj["source_deleted_at"] = deleted_at
-                    s_obj["sync_revision"] = next_rev
-                    updated_summary = json.dumps(s_obj, ensure_ascii=False)
-                except Exception:
-                    pass
-                if updated_full:
-                    try:
-                        f_obj = json.loads(updated_full)
-                        f_obj["is_source_deleted"] = True
-                        f_obj["source_deleted_at"] = deleted_at
-                        f_obj["sync_revision"] = next_rev
-                        updated_full = json.dumps(f_obj, ensure_ascii=False)
-                    except Exception:
-                        pass
+                summary = self._mark_row_recycled_Unlocked(conn, r, deleted_at)
+                if summary is not None:
+                    recycled.append(summary)
+        return recycled
 
-                conn.execute(
-                    """
-                    UPDATE sessions
-                    SET source_deleted = 1,
-                        source_deleted_at = ?,
-                        sync_revision = ?,
-                        summary_json = ?,
-                        full_json = ?
-                    WHERE key = ?
-                    """,
-                    (deleted_at, next_rev, updated_summary, updated_full, r["key"]),
-                )
-                moved_count += 1
-        return moved_count
+    def reconcile_vendor_sessions(self, vendor: Vendor, live_session_ids: set[str]) -> int:
+        """Move local sessions missing from the vendor's live scan into the Recycle Bin (`source_deleted=1`).
+
+        Multi-device / Cloud Sync safety guard:
+        Strictly scopes reconciliation to rows belonging to `self.device_id` (or legacy empty `device_id`),
+        never touching sessions synced from other computers (`device_id != self.device_id`).
+        """
+        return len(self.reconcile_vendor_sessions_detailed(vendor, live_session_ids))
 
     def count_recycle_bin_sessions(self, *, vendor: str | None = None) -> int:
         with self._connect() as conn:

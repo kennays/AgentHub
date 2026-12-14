@@ -30,6 +30,7 @@ class CodexCliSurface(BaseSessionSurface):
 
     def __init__(self, home: Path) -> None:
         self.home = home
+        self._rollout_tid_cache: dict[tuple[str, int, int], str] = {}
 
     def read_index_catalog(self) -> dict[str, dict[str, Any]]:
         """Read thread titles and timestamps from CLI session_index.jsonl."""
@@ -55,16 +56,24 @@ class CodexCliSurface(BaseSessionSurface):
             for f in sorted(root.rglob("*.jsonl")):
                 if not f.is_file() or f.name.endswith(".dropped.jsonl"):
                     continue
-                tid: str | None = None
-                for _, first_obj in iter_jsonl_safe(f):
-                    if first_obj.get("type") == "session_meta":
-                        pl = first_obj.get("payload") or {}
-                        tid = pl.get("session_id") or pl.get("id")
-                    break
+                try:
+                    st = f.stat()
+                except OSError:
+                    continue
+                cache_key = (str(f), st.st_mtime_ns, st.st_size)
+                tid: str | None = self._rollout_tid_cache.get(cache_key)
                 if not tid:
-                    uuids = ROLLOUT_UUID_RE.findall(f.stem)
-                    if uuids:
-                        tid = uuids[0]
+                    for _, first_obj in iter_jsonl_safe(f):
+                        if first_obj.get("type") == "session_meta":
+                            pl = first_obj.get("payload") or {}
+                            tid = pl.get("session_id") or pl.get("id")
+                        break
+                    if not tid:
+                        uuids = ROLLOUT_UUID_RE.findall(f.stem)
+                        if uuids:
+                            tid = uuids[0]
+                    if tid:
+                        self._rollout_tid_cache[cache_key] = tid
                 if tid:
                     mapping.setdefault(tid, []).append(f)
         for files in mapping.values():

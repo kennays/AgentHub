@@ -37,6 +37,8 @@ export const zhCN = {
       mcp: "MCP {count}",
       diagnostics: "日志与诊断",
       localFirst: "本地控制平面",
+      liveSyncOn: "实时同步",
+      liveSyncConnecting: "重连中",
     },
     errorBoundary: {
       title: "界面渲染发生异常（已自动记录至本地日志中心）",
@@ -68,6 +70,9 @@ export const zhCN = {
     globalScope: "全局",
     ok: "正常",
     error: "异常",
+    externalDiskUpdated: "检测到该文件在外部已被更新；为保护您未保存的修改，未自动覆盖当前编辑内容。",
+    reloadFromDisk: "加载最新磁盘内容",
+    keepCurrentEdit: "保留当前编辑",
   },
   sessions: {
     searchPlaceholder: "全文检索对话正文、思考链、工具名称或参数...",
@@ -120,6 +125,7 @@ export const zhCN = {
       extensionBadge: "厂商新版扩展块",
       compactionTitle: "上下文压缩检查点 (Compaction Checkpoint)",
       missingMedia: "源客户端临时图片已被系统清理：{name}",
+      newMessagesBtn: "有新消息 ({count})",
     },
     migrate: {
       modalTitle: "跨平台全量上下文迁移",

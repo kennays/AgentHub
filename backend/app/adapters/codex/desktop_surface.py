@@ -135,6 +135,25 @@ class CodexDesktopSurface(BaseSessionSurface):
         except Exception:
             return set()
 
+    def probe_sqlite_thread_watermarks(self) -> dict[str, str]:
+        """Fast single-query watermark per thread (`count:max_updated_ordinal:max_rollout_ordinal`)."""
+        th_db = self.home / "thread_history_1.sqlite"
+        if not th_db.is_file():
+            return {}
+        try:
+            with readonly_sqlite_conn(th_db) as conn:
+                rows = conn.execute(
+                    "SELECT thread_id, COUNT(*), COALESCE(MAX(updated_at_ordinal), 0), COALESCE(MAX(rollout_ordinal), 0) "
+                    "FROM thread_items GROUP BY thread_id"
+                ).fetchall()
+                return {
+                    str(r[0]): f"{r[1]}:{r[2]}:{r[3]}"
+                    for r in rows
+                    if r[0]
+                }
+        except Exception:
+            return {}
+
     def parse_sqlite_thread_items(self, thread_id: str) -> list[IREvent]:
         """Reconstruct conversation events from Desktop's thread_history_1.sqlite projection."""
         th_db = self.home / "thread_history_1.sqlite"

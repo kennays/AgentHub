@@ -39,6 +39,8 @@ export const enUS: TranslationSchema = {
       mcp: "MCP {count}",
       diagnostics: "Logs & Diagnostics",
       localFirst: "Local Control Plane",
+      liveSyncOn: "Live Sync",
+      liveSyncConnecting: "Reconnecting",
     },
     errorBoundary: {
       title: "UI Render Exception (Logged automatically to local diagnostics)",
@@ -70,6 +72,9 @@ export const enUS: TranslationSchema = {
     globalScope: "Global",
     ok: "OK",
     error: "Error",
+    externalDiskUpdated: "External changes detected on disk; auto-overwrite skipped to protect your unsaved edits.",
+    reloadFromDisk: "Reload Disk Version",
+    keepCurrentEdit: "Keep My Edits",
   },
   sessions: {
     searchPlaceholder: "Full-text search messages, thinking chains, tool names or args...",
@@ -123,6 +128,7 @@ export const enUS: TranslationSchema = {
       extensionBadge: "Vendor Extension Block",
       compactionTitle: "Context Compaction Checkpoint",
       missingMedia: "Temporary client image cleaned up by OS: {name}",
+      newMessagesBtn: "New messages ({count})",
     },
     migrate: {
       modalTitle: "Cross-Vendor Context Migration",

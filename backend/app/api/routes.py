@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncIterator
 from urllib.parse import quote
 
-from fastapi import APIRouter, HTTPException, Query
-from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import FileResponse, PlainTextResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.core.logging_system import LOG_MANAGER, get_logger, log_event
@@ -96,14 +98,66 @@ def create_api_router(hub: HubManager) -> APIRouter:
         }
 
     @router.post("/reindex")
-    def trigger_reindex(vendor: Vendor | None = None) -> dict[str, Any]:
-        counts = hub.reindex_all([vendor] if vendor else None)
+    def trigger_reindex(vendor: Vendor | None = None, force: bool = False) -> dict[str, Any]:
+        counts = hub.reindex_all([vendor] if vendor else None, force=force)
         return {
             "ok": True,
             "indexed": counts,
             "moved_to_recycle_bin": getattr(hub, "last_recycled_counts", {}),
             "recycle_bin_count": hub.db.count_recycle_bin_sessions(),
         }
+
+    @router.get("/events/stream")
+    async def stream_realtime_events(
+        request: Request,
+        max_events: int | None = Query(default=None, ge=1, le=500),
+    ) -> StreamingResponse:
+        """Server-Sent Events (SSE) stream pushing live local session, recycle-bin, and config updates."""
+        loop = asyncio.get_running_loop()
+        queue, unsubscribe = hub.event_broker.subscribe_async(loop)
+
+        async def _event_generator() -> AsyncIterator[str]:
+            emitted = 0
+            try:
+                handshake = {
+                    "seq": hub.event_broker.current_seq,
+                    "type": "connected",
+                    "payload": {
+                        "watching": bool(hub.watcher and hub.watcher.is_running),
+                        "watched_roots": hub.watcher.watched_roots if hub.watcher else [],
+                    },
+                }
+                yield f"data: {json.dumps(handshake, ensure_ascii=False)}\n\n"
+                emitted += 1
+                if max_events is not None and emitted >= max_events:
+                    return
+
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        item = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except TimeoutError:
+                        yield ": keepalive\n\n"
+                        continue
+                    if item is None:
+                        break
+                    yield f"id: {item['seq']}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+                    emitted += 1
+                    if max_events is not None and emitted >= max_events:
+                        break
+            finally:
+                unsubscribe()
+
+        return StreamingResponse(
+            _event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     # -----------------------------------------------------------------
     # Pillar 1: Sessions & Search

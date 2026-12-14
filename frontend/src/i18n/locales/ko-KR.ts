@@ -39,6 +39,8 @@ export const koKR: TranslationSchema = {
       mcp: "MCP {count}",
       diagnostics: "로그 및 진단",
       localFirst: "로컬 컨트롤 플레인",
+      liveSyncOn: "실시간 동기화",
+      liveSyncConnecting: "재연결 중",
     },
     errorBoundary: {
       title: "화면 렌더링 예외 발생 (로컬 진단 센터에 자동 기록됨)",
@@ -70,6 +72,9 @@ export const koKR: TranslationSchema = {
     globalScope: "전역",
     ok: "정상",
     error: "오류",
+    externalDiskUpdated: "외부에서 파일이 변경되었습니다. 저장되지 않은 편집 내용을 보호하기 위해 자동으로 덮어쓰지 않았습니다.",
+    reloadFromDisk: "디스크 최신본 불러오기",
+    keepCurrentEdit: "현재 편집 유지",
   },
   sessions: {
     searchPlaceholder: "대화 본문, 추론 체인, 도구 이름 및 인자 전문 검색...",
@@ -123,6 +128,7 @@ export const koKR: TranslationSchema = {
       extensionBadge: "벤더 확장 블록",
       compactionTitle: "컨텍스트 압축 체크포인트 (Compaction Checkpoint)",
       missingMedia: "원본 클라이언트의 임시 이미지가 시스템에서 정리됨: {name}",
+      newMessagesBtn: "새 메시지 ({count})",
     },
     migrate: {
       modalTitle: "플랫폼 간 전체 컨텍스트 마이그레이션",

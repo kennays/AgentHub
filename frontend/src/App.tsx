@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { hubApi } from "./api/client";
+import { useRealtimeEvents } from "./api/realtime";
 import type { OverviewStats } from "./api/types";
 import { useToast } from "./components/ui";
 import { ExtensionsView } from "./features/extensions/ExtensionsView";
@@ -45,6 +46,18 @@ export function App() {
     const timer = window.setTimeout(loadOverview, 2000);
     return () => window.clearTimeout(timer);
   }, [loadOverview]);
+
+  const overviewDebounceRef = useRef<number | null>(null);
+  useRealtimeEvents((ev) => {
+    if (ev.type === "connected") return;
+    if (overviewDebounceRef.current !== null) {
+      window.clearTimeout(overviewDebounceRef.current);
+    }
+    overviewDebounceRef.current = window.setTimeout(() => {
+      overviewDebounceRef.current = null;
+      loadOverview();
+    }, 350);
+  });
 
   const handleReindex = async () => {
     setReindexing(true);

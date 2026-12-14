@@ -18,6 +18,7 @@ from app.adapters.claude_code.core import (
 )
 from app.adapters.claude_code.desktop_surface import ClaudeDesktopSurface
 from app.adapters.claude_code.tool_codec import ClaudeToolCodec
+from app.adapters.common import iter_jsonl_safe
 from app.models.ir import (
     IRSession,
     MigrationRequest,
@@ -48,6 +49,50 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
         self.desktop_surface = ClaudeDesktopSurface(self.home)
         self.config_store = ClaudeConfigStore(self.home, self.claude_json)
         self.tool_codec = ClaudeToolCodec()
+        self._file_sid_cache: dict[tuple[str, int, int], str] = {}
+
+    def _resolve_file_session_id(self, path: Path, st_mtime_ns: int, st_size: int) -> str:
+        cache_key = (str(path), st_mtime_ns, st_size)
+        cached = self._file_sid_cache.get(cache_key)
+        if cached:
+            return cached
+        sid = path.stem
+        for _, rec in iter_jsonl_safe(path):
+            raw_sid = rec.get("sessionId")
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                sid = raw_sid.strip()
+                break
+        self._file_sid_cache[cache_key] = sid
+        return sid
+
+    def probe_session_fingerprints(self) -> dict[str, str]:
+        fps: dict[str, str] = {}
+        for path in self.cli_surface.iter_session_files():
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            sid = self._resolve_file_session_id(path, st.st_mtime_ns, st.st_size)
+            companion_dir = path.parent / path.stem
+            ct_sig = "-"
+            ct_file = companion_dir / "custom-title.json"
+            if ct_file.is_file():
+                try:
+                    cst = ct_file.stat()
+                    ct_sig = f"{cst.st_mtime_ns}:{cst.st_size}"
+                except OSError:
+                    pass
+            sub_sig = "0:0"
+            sub_dir = companion_dir / "subagents"
+            if sub_dir.is_dir():
+                try:
+                    sub_files = list(sub_dir.glob("*.jsonl"))
+                    max_sub_m = max((sf.stat().st_mtime_ns for sf in sub_files), default=0)
+                    sub_sig = f"{len(sub_files)}:{max_sub_m}"
+                except OSError:
+                    pass
+            fps[sid] = f"{st.st_mtime_ns}:{st.st_size}|ct={ct_sig}|sub={sub_sig}"
+        return fps
 
     def _parse_one(self, path: Path) -> IRSession | None:
         custom_title, subagent_ids = self.desktop_surface.read_companion_metadata(path)

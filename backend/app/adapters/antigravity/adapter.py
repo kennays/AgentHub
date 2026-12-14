@@ -19,6 +19,7 @@ from app.adapters.antigravity.core import (
 from app.adapters.antigravity.desktop_surface import AntigravityDesktopSurface
 from app.adapters.antigravity.tool_codec import AntigravityToolCodec
 from app.adapters.base import ComposedAgentAdapter
+from app.adapters.common import readonly_sqlite_conn
 from app.models.ir import (
     IRSession,
     MigrationRequest,
@@ -54,6 +55,45 @@ class AntigravityAdapter(ComposedAgentAdapter):
             | self.cli_surface.discover_db_conversation_ids()
         )
         return sorted(ids)
+
+    @staticmethod
+    def _stat_sig(path: Path) -> str:
+        try:
+            st = path.stat()
+            return f"{st.st_mtime_ns}:{st.st_size}"
+        except OSError:
+            return "-"
+
+    def _probe_summary_db_watermarks(self) -> dict[str, str]:
+        sum_db = self.agy_home / "conversation_summaries.db"
+        if not sum_db.is_file():
+            return {}
+        try:
+            with readonly_sqlite_conn(sum_db) as conn:
+                rows = conn.execute(
+                    "SELECT conversation_id, title, step_count, last_modified_time FROM conversation_summaries"
+                ).fetchall()
+                return {
+                    str(r[0]): f"{r[1]}:{r[2]}:{r[3]}"
+                    for r in rows
+                    if r[0]
+                }
+        except Exception:
+            return {}
+
+    def probe_session_fingerprints(self) -> dict[str, str]:
+        summary_marks = self._probe_summary_db_watermarks()
+        fps: dict[str, str] = {}
+        for cid in self._discover_conversation_ids():
+            brain_logs = self.agy_home / "brain" / cid / ".system_generated" / "logs"
+            tf_sig = self._stat_sig(brain_logs / "transcript_full.jsonl")
+            t_sig = self._stat_sig(brain_logs / "transcript.jsonl")
+            pb_sig = self._stat_sig(self.agy_home / "annotations" / f"{cid}.pbtxt")
+            db_sig = self._stat_sig(self.agy_home / "conversations" / f"{cid}.db")
+            wal_sig = self._stat_sig(self.agy_home / "conversations" / f"{cid}.db-wal")
+            sum_sig = summary_marks.get(cid, "-")
+            fps[cid] = f"tf={tf_sig}|t={t_sig}|pb={pb_sig}|db={db_sig}|wal={wal_sig}|s={sum_sig}"
+        return fps
 
     def _load_one(self, conv_id: str, *, known_projects: list[str]) -> IRSession | None:
         sess = self.desktop_surface.parse_conversation(conv_id, known_projects=known_projects)

@@ -49,6 +49,33 @@ class CodexAdapter(ComposedAgentAdapter):
         catalog = self.cli_surface.read_index_catalog()
         return self.desktop_surface.merge_desktop_catalog(catalog)
 
+    def probe_session_fingerprints(self) -> dict[str, str]:
+        catalog = self._merged_catalog()
+        jsonl_map = self.cli_surface.discover_rollout_files()
+        sqlite_watermarks = self.desktop_surface.probe_sqlite_thread_watermarks()
+        all_ids = set(jsonl_map.keys()) | set(sqlite_watermarks.keys())
+        fps: dict[str, str] = {}
+        for tid in sorted(all_ids):
+            tmeta = catalog.get(tid, {})
+            if tmeta.get("missing_candidate") and tid not in jsonl_map and not tmeta.get("in_state_db"):
+                continue
+            file_sigs: list[str] = []
+            for rf in jsonl_map.get(tid, []):
+                try:
+                    st = rf.stat()
+                    file_sigs.append(f"{rf.name}:{st.st_mtime_ns}:{st.st_size}")
+                except OSError:
+                    continue
+            cat_sig = (
+                f"{tmeta.get('title', '')}|"
+                f"{tmeta.get('updated_at', '')}|"
+                f"{int(bool(tmeta.get('is_archived')))}|"
+                f"{tmeta.get('cwd', '')}"
+            )
+            sq_sig = sqlite_watermarks.get(tid, "-")
+            fps[tid] = f"f={'~'.join(file_sigs)};c={cat_sig};s={sq_sig}"
+        return fps
+
     def load_all_sessions(self) -> list[IRSession]:
         catalog = self._merged_catalog()
         jsonl_map = self.cli_surface.discover_rollout_files()

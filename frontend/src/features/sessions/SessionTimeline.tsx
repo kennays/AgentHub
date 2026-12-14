@@ -1,5 +1,6 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowDown,
   Bot,
   Brain,
   ChevronRight,
@@ -26,15 +27,78 @@ function resolveMediaSrc(m: MediaBlock): string {
 }
 
 export function SessionTimeline({
+  sessionKey,
   events,
   showThinking,
   showTools,
 }: {
+  sessionKey: string;
   events: IREvent[];
   showThinking: boolean;
   showTools: boolean;
 }) {
   const { t, fmt, formatShortTime } = useI18n();
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const prevKeyRef = useRef<string>("");
+  const prevSigRef = useRef<{ count: number; tailLen: number }>({ count: 0, tailLen: 0 });
+  const [unreadCount, setUnreadCount] = useState<number>(0);
+
+  const handleScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist <= 108;
+    isNearBottomRef.current = near;
+    if (near && unreadCount > 0) {
+      setUnreadCount(0);
+    }
+  };
+
+  const scrollToLatest = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    isNearBottomRef.current = true;
+    setUnreadCount(0);
+  };
+
+  useEffect(() => {
+    const tailLen = events.length > 0 ? (events[events.length - 1].text?.length || 0) : 0;
+    if (prevKeyRef.current !== sessionKey) {
+      prevKeyRef.current = sessionKey;
+      prevSigRef.current = { count: events.length, tailLen };
+      setUnreadCount(0);
+      const el = scrollRef.current;
+      if (el) {
+        isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= 108;
+      } else {
+        isNearBottomRef.current = true;
+      }
+      return;
+    }
+
+    const grew =
+      events.length > prevSigRef.current.count ||
+      (events.length === prevSigRef.current.count && tailLen > prevSigRef.current.tailLen);
+
+    if (grew) {
+      const addedCount = Math.max(1, events.length - prevSigRef.current.count);
+      prevSigRef.current = { count: events.length, tailLen };
+      if (isNearBottomRef.current) {
+        window.requestAnimationFrame(() => {
+          const el = scrollRef.current;
+          if (el) {
+            el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+          }
+        });
+      } else {
+        setUnreadCount((c) => c + addedCount);
+      }
+    } else {
+      prevSigRef.current = { count: events.length, tailLen };
+    }
+  }, [sessionKey, events]);
 
   const timelineItems = useMemo(() => {
     const resMap = new Map<string, { ev: IREvent; idx: number }>();
@@ -94,8 +158,9 @@ export function SessionTimeline({
   };
 
   return (
-    <div className="ah-canvas-scroll">
-      <div className="ah-timeline">
+    <div style={{ position: "relative", flex: 1, display: "flex", flexDirection: "column", minHeight: 0 }}>
+      <div ref={scrollRef} onScroll={handleScroll} className="ah-canvas-scroll">
+        <div className="ah-timeline">
         {timelineItems.map(({ ev, pairedResult }) => {
           if (ev.kind === "compaction") {
             return (
@@ -250,7 +315,36 @@ export function SessionTimeline({
             </article>
           );
         })}
+        </div>
       </div>
+
+      {unreadCount > 0 && (
+        <button
+          type="button"
+          onClick={scrollToLatest}
+          style={{
+            position: "absolute",
+            right: 24,
+            bottom: 20,
+            zIndex: 20,
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 6,
+            padding: "7px 14px",
+            borderRadius: 999,
+            border: "1px solid var(--accent)",
+            background: "var(--accent)",
+            color: "#ffffff",
+            fontSize: "var(--text-xs)",
+            fontWeight: 600,
+            cursor: "pointer",
+            boxShadow: "0 6px 18px rgba(0, 0, 0, 0.28)",
+          }}
+        >
+          <ArrowDown size={13} />
+          <span>{fmt(t.sessions.timeline.newMessagesBtn, { count: unreadCount })}</span>
+        </button>
+      )}
     </div>
   );
 }
