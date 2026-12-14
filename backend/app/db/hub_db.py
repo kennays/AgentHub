@@ -117,6 +117,14 @@ class HubDatabase:
                     synced_at TEXT
                 );
                 CREATE INDEX IF NOT EXISTS idx_media_sync_status ON media_assets(sync_status);
+
+                CREATE TABLE IF NOT EXISTS source_fingerprints (
+                    vendor TEXT NOT NULL,
+                    session_id TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    is_empty INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (vendor, session_id)
+                );
                 """
             )
             # Forward-migrate older local SQLite tables if created before cloud columns existed
@@ -139,6 +147,16 @@ class HubDatabase:
             mig_cols = {r[1] for r in conn.execute("PRAGMA table_info('migration_history')").fetchall()}
             if "device_id" not in mig_cols:
                 conn.execute("ALTER TABLE migration_history ADD COLUMN device_id TEXT NOT NULL DEFAULT ''")
+
+            # Backfill persistent source_fingerprints from existing sessions rows on upgrade
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO source_fingerprints(vendor, session_id, fingerprint, is_empty)
+                SELECT vendor, id, source_fingerprint, 0
+                FROM sessions
+                WHERE tombstone = 0 AND source_deleted = 0 AND source_fingerprint != ''
+                """
+            )
 
     def upsert_media_asset(self, meta: dict[str, Any]) -> None:
         with self._lock, self._connect() as conn:
@@ -204,6 +222,104 @@ class HubDatabase:
                 conn.execute("VACUUM")
             finally:
                 conn.close()
+
+    def has_any_cached_sessions(self) -> bool:
+        """Fast O(1) check whether local SQLite cache already holds active indexed sessions."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE tombstone = 0 AND source_deleted = 0 LIMIT 1"
+            ).fetchone()
+            return row is not None
+
+    def get_session_overview_aggregates(self) -> dict[str, Any]:
+        """Sub-millisecond SQL GROUP BY aggregation for `/api/overview` (zero JSON deserialization)."""
+        by_vendor: dict[str, int] = {"codex": 0, "claude": 0, "antigravity": 0}
+        projects: set[str] = set()
+        total = 0
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT vendor, project_name, COUNT(*) AS cnt
+                FROM sessions
+                WHERE tombstone = 0 AND source_deleted = 0 AND is_subagent = 0
+                GROUP BY vendor, project_name
+                """
+            ).fetchall()
+            for r in rows:
+                v_str = str(r["vendor"])
+                c_val = int(r["cnt"])
+                by_vendor[v_str] = by_vendor.get(v_str, 0) + c_val
+                total += c_val
+                pname = str(r["project_name"] or "")
+                if pname and pname != "未绑定目录":
+                    projects.add(pname)
+
+            rec_row = conn.execute(
+                "SELECT COUNT(*) FROM sessions WHERE tombstone = 0 AND source_deleted = 1"
+            ).fetchone()
+            recycle_cnt = int(rec_row[0]) if rec_row else 0
+
+        return {
+            "total_sessions": total,
+            "sessions_by_vendor": by_vendor,
+            "recycle_bin_count": recycle_cnt,
+            "projects": sorted(projects),
+        }
+
+    def get_known_fingerprints(self, vendor: Vendor) -> tuple[dict[str, str], set[str]]:
+        """Return `(fingerprint_map, empty_session_ids)` persisted across app restarts."""
+        fp_map = self.get_active_fingerprints(vendor)
+        empty_ids: set[str] = set()
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT session_id, fingerprint, is_empty FROM source_fingerprints WHERE vendor = ?",
+                (vendor.value,),
+            ).fetchall()
+            for r in rows:
+                sid = str(r["session_id"])
+                fp = str(r["fingerprint"])
+                if int(r["is_empty"] or 0) == 1:
+                    empty_ids.add(sid)
+                    fp_map[sid] = fp
+                elif sid not in fp_map and fp:
+                    # Do not treat a missing/purged session row as cached active unless present in active_fingerprints
+                    pass
+        return fp_map, empty_ids
+
+    def save_known_fingerprints(
+        self,
+        vendor: Vendor,
+        entries: list[tuple[str, str, bool]],
+        *,
+        prune_live_ids: set[str] | None = None,
+    ) -> None:
+        """Persist file fingerprints (including 0-event empty/meta files) so warm startups skip them in O(1)."""
+        with self._lock, self._connect() as conn:
+            if entries:
+                conn.executemany(
+                    """
+                    INSERT INTO source_fingerprints(vendor, session_id, fingerprint, is_empty)
+                    VALUES (?,?,?,?)
+                    ON CONFLICT(vendor, session_id) DO UPDATE SET
+                        fingerprint=excluded.fingerprint,
+                        is_empty=excluded.is_empty
+                    """,
+                    [(vendor.value, sid, fp, 1 if is_emp else 0) for sid, fp, is_emp in entries if fp],
+                )
+            if prune_live_ids is not None:
+                existing = {
+                    str(r[0])
+                    for r in conn.execute(
+                        "SELECT session_id FROM source_fingerprints WHERE vendor = ?",
+                        (vendor.value,),
+                    ).fetchall()
+                }
+                stale = existing - prune_live_ids
+                if stale:
+                    conn.executemany(
+                        "DELETE FROM source_fingerprints WHERE vendor = ? AND session_id = ?",
+                        [(vendor.value, sid) for sid in stale],
+                    )
 
     def get_active_fingerprints(self, vendor: Vendor) -> dict[str, str]:
         """Return `{session_id: source_fingerprint}` for active local sessions that already have cached full_json."""
@@ -272,6 +388,14 @@ class HubDatabase:
                     conn.execute(
                         "UPDATE sessions SET source_fingerprint = ? WHERE key = ?",
                         (source_fingerprint, key),
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO source_fingerprints(vendor, session_id, fingerprint, is_empty)
+                        VALUES (?,?,?,0)
+                        ON CONFLICT(vendor, session_id) DO UPDATE SET fingerprint=excluded.fingerprint, is_empty=0
+                        """,
+                        (session.vendor.value, session.id, source_fingerprint),
                     )
                 return summary, False
 
@@ -352,6 +476,15 @@ class HubDatabase:
                 "VALUES (?,?,?,?,?,?,?)",
                 (key, session.vendor.value, session.title, session.project_path, msgs_txt, think_txt, tools_txt),
             )
+            if effective_fp:
+                conn.execute(
+                    """
+                    INSERT INTO source_fingerprints(vendor, session_id, fingerprint, is_empty)
+                    VALUES (?,?,?,0)
+                    ON CONFLICT(vendor, session_id) DO UPDATE SET fingerprint=excluded.fingerprint, is_empty=0
+                    """,
+                    (session.vendor.value, session.id, effective_fp),
+                )
             return summary, True
 
     def _mark_row_recycled_Unlocked(
@@ -395,6 +528,11 @@ class HubDatabase:
             WHERE key = ?
             """,
             (deleted_at, next_rev, updated_summary, updated_full, row["key"]),
+        )
+        v_prefix = str(row["key"]).split(":", 1)[0]
+        conn.execute(
+            "DELETE FROM source_fingerprints WHERE vendor = ? AND session_id = ?",
+            (v_prefix, str(row["id"])),
         )
         return parsed_summary
 

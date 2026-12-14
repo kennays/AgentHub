@@ -161,7 +161,7 @@ def main() -> None:
             env=vite_env,
         )
 
-        supervisor.wait_http_ready(f"{api_origin}/api/overview", label="后端 FastAPI")
+        supervisor.wait_http_ready(f"{api_origin}/api/health", label="后端 FastAPI")
         supervisor.wait_http_ready(vite_origin, label="前端 Vite HMR")
 
         if args.smoke_test:

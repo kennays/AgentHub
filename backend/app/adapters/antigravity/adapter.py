@@ -127,6 +127,27 @@ class AntigravityAdapter(ComposedAgentAdapter):
             session_id, known_projects=self.desktop_surface.known_project_paths()
         )
 
+    def load_sessions_by_ids(self, session_ids: set[str]) -> dict[str, IRSession]:
+        if not session_ids:
+            return {}
+        known_projects = self.desktop_surface.known_project_paths()
+        out: dict[str, IRSession] = {}
+        for cid in sorted(session_ids):
+            try:
+                sess = self._load_one(cid, known_projects=known_projects)
+                if sess and sess.event_count > 0:
+                    out[sess.id] = sess
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.WARNING,
+                    f"跳过解析异常的 Antigravity 会话 {cid}: {exc}",
+                    event="adapter.session_parse_skipped",
+                    vendor="antigravity",
+                    context={"session_id": cid, "error": str(exc)},
+                )
+        return out
+
     def write_migrated_session(
         self,
         source_session: IRSession,

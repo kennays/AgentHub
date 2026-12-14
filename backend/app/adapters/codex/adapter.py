@@ -112,6 +112,31 @@ class CodexAdapter(ComposedAgentAdapter):
             return None
         return self._load_one(session_id, catalog=catalog, jsonl_map=jsonl_map, sqlite_ids=sqlite_ids)
 
+    def load_sessions_by_ids(self, session_ids: set[str]) -> dict[str, IRSession]:
+        if not session_ids:
+            return {}
+        catalog = self._merged_catalog()
+        jsonl_map = self.cli_surface.discover_rollout_files()
+        sqlite_ids = self.desktop_surface.discover_sqlite_thread_ids()
+        out: dict[str, IRSession] = {}
+        for tid in sorted(session_ids):
+            if tid not in jsonl_map and tid not in sqlite_ids:
+                continue
+            try:
+                sess = self._load_one(tid, catalog=catalog, jsonl_map=jsonl_map, sqlite_ids=sqlite_ids)
+                if sess and sess.event_count > 0:
+                    out[sess.id] = sess
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.WARNING,
+                    f"跳过解析异常的 Codex 会话 {tid}: {exc}",
+                    event="adapter.session_parse_skipped",
+                    vendor="codex",
+                    context={"session_id": tid, "error": str(exc)},
+                )
+        return out
+
     def _load_one(
         self,
         session_id: str,

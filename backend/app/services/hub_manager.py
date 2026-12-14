@@ -99,7 +99,8 @@ class HubManager:
         self.self_write_guard = SelfWriteGuard()
         self.watcher: VendorDirectoryWatcher | None = None
         self._index_lock = threading.RLock()
-        self._empty_fp_cache: dict[tuple[str, str], str] = {}
+        self._asset_counts_lock = threading.Lock()
+        self._asset_counts_cache: dict[str, int] | None = None
         self.last_recycled_counts: dict[str, int] = {}
         self._register_commands()
         log_event(
@@ -233,6 +234,30 @@ class HubManager:
     # Pillar 1: Sessions & FTS5 Indexing
     # =====================================================================
 
+    def invalidate_asset_counts_cache(self) -> None:
+        with self._asset_counts_lock:
+            self._asset_counts_cache = None
+
+    def _get_cached_asset_counts(self) -> dict[str, int]:
+        with self._asset_counts_lock:
+            if self._asset_counts_cache is not None:
+                return dict(self._asset_counts_cache)
+        computed = {
+            "memories_count": len(self.list_all_memories()),
+            "skills_count": len(self.list_all_skills()),
+            "plugins_count": len(self.list_all_plugins()),
+            "mcp_count": len(self.list_all_mcp_servers()),
+        }
+        with self._asset_counts_lock:
+            self._asset_counts_cache = computed
+        return dict(computed)
+
+    def get_overview_stats(self) -> dict[str, Any]:
+        """Fast O(1) overview combining SQLite GROUP BY session aggregates + cached config asset counts."""
+        agg = self.db.get_session_overview_aggregates()
+        assets = self._get_cached_asset_counts()
+        return {**agg, **assets}
+
     def reindex_all(self, vendors: list[Vendor] | None = None, *, force: bool = False) -> dict[str, int]:
         t0 = time.perf_counter()
         counts: dict[str, int] = {}
@@ -244,70 +269,84 @@ class HubManager:
                 vt0 = time.perf_counter()
                 bundle = self.registry.get(v)
                 live_fps = None if force else bundle.reader.probe_session_fingerprints()
-                db_fps = {} if force else self.db.get_active_fingerprints(v)
 
-                parsed_count = 0
-                skipped_unchanged = 0
-
-                if live_fps is not None and db_fps:
-                    changed_ids = [
+                if live_fps is not None and not force:
+                    known_fps, empty_ids = self.db.get_known_fingerprints(v)
+                    changed_ids = {
                         sid
                         for sid, fp in live_fps.items()
-                        if db_fps.get(sid) != fp and self._empty_fp_cache.get((v.value, sid)) != fp
-                    ]
+                        if known_fps.get(sid) != fp
+                    }
                     skipped_unchanged = max(0, len(live_fps) - len(changed_ids))
+                    parsed_count = 0
+                    fp_updates: list[tuple[str, str, bool]] = []
 
-                    if len(changed_ids) <= 8:
-                        for sid in changed_ids:
+                    if changed_ids:
+                        loaded_map = bundle.reader.load_sessions_by_ids(changed_ids)
+                        for sid in sorted(changed_ids):
                             fp = live_fps[sid]
-                            sess = bundle.reader.load_session(sid)
-                            if sess and sess.event_count > 0:
+                            sess = loaded_map.get(sid)
+                            if sess is not None and sess.event_count > 0:
                                 self.db.upsert_session(sess, source_fingerprint=fp)
-                                self._empty_fp_cache.pop((v.value, sid), None)
+                                empty_ids.discard(sid)
+                                fp_updates.append((sess.id, fp, False))
+                                if sid != sess.id:
+                                    fp_updates.append((sid, fp, False))
                                 parsed_count += 1
                             else:
-                                self._empty_fp_cache[(v.value, sid)] = fp
+                                empty_ids.add(sid)
+                                fp_updates.append((sid, fp, True))
                                 self.db.recycle_single_session(v, sid)
-                        empty_ids = {sid for (vv, sid) in self._empty_fp_cache if vv == v.value}
-                        valid_live_ids = set(live_fps.keys()) - empty_ids
-                        moved_to_recycle = self.db.reconcile_vendor_sessions(v, valid_live_ids)
-                        counts[v.value] = len(self.db.get_active_fingerprints(v))
-                        recycled_counts[v.value] = moved_to_recycle
-                        log_event(
-                            self._logger,
-                            logging.INFO,
-                            f"完成 {v.value} 增量会话对账: 活跃 {counts[v.value]} 条（增量重解析 {parsed_count} 条，指纹跳过 {skipped_unchanged} 条，移入回收站 {moved_to_recycle} 条）",
-                            event="index.vendor_completed",
-                            vendor=v.value,
-                            duration_ms=(time.perf_counter() - vt0) * 1000.0,
-                            context={
-                                "indexed_count": counts[v.value],
-                                "parsed_count": parsed_count,
-                                "skipped_unchanged": skipped_unchanged,
-                                "moved_to_recycle_bin": moved_to_recycle,
-                            },
-                        )
-                        continue
 
-                # Cold start, forced full scan, or large batch change (>8 sessions): bulk pass
-                probe_map = live_fps if live_fps is not None else (bundle.reader.probe_session_fingerprints() or {})
+                    self.db.save_known_fingerprints(
+                        v,
+                        fp_updates,
+                        prune_live_ids=set(live_fps.keys()),
+                    )
+                    valid_live_ids = set(live_fps.keys()) - empty_ids
+                    moved_to_recycle = self.db.reconcile_vendor_sessions(v, valid_live_ids)
+                    active_cnt = len(self.db.get_active_fingerprints(v))
+                    counts[v.value] = active_cnt
+                    recycled_counts[v.value] = moved_to_recycle
+                    log_event(
+                        self._logger,
+                        logging.INFO,
+                        f"完成 {v.value} 增量会话对账: 活跃 {active_cnt} 条（增量解析 {parsed_count} 条，指纹跳过 {skipped_unchanged} 条，移入回收站 {moved_to_recycle} 条）",
+                        event="index.vendor_completed",
+                        vendor=v.value,
+                        duration_ms=(time.perf_counter() - vt0) * 1000.0,
+                        context={
+                            "indexed_count": active_cnt,
+                            "parsed_count": parsed_count,
+                            "skipped_unchanged": skipped_unchanged,
+                            "moved_to_recycle_bin": moved_to_recycle,
+                        },
+                    )
+                    continue
+
+                # Forced full scan (`force=True`) or future adapter without fingerprint probing
+                probe_map = bundle.reader.probe_session_fingerprints() or {}
                 full_sessions = bundle.reader.load_all_sessions()
                 live_ids: set[str] = set()
+                fp_records: list[tuple[str, str, bool]] = []
                 for full in full_sessions:
                     live_ids.add(full.id)
                     fp = probe_map.get(full.id, "")
                     self.db.upsert_session(full, source_fingerprint=fp)
-                    self._empty_fp_cache.pop((v.value, full.id), None)
+                    if fp:
+                        fp_records.append((full.id, fp, False))
                 for sid, fp in probe_map.items():
-                    if sid not in live_ids:
-                        self._empty_fp_cache[(v.value, sid)] = fp
+                    if sid not in live_ids and fp:
+                        fp_records.append((sid, fp, True))
+                if probe_map:
+                    self.db.save_known_fingerprints(v, fp_records, prune_live_ids=set(probe_map.keys()))
                 moved_to_recycle = self.db.reconcile_vendor_sessions(v, live_ids)
                 counts[v.value] = len(full_sessions)
                 recycled_counts[v.value] = moved_to_recycle
                 log_event(
                     self._logger,
                     logging.INFO,
-                    f"完成 {v.value} 本地会话扫描，共索引 {len(full_sessions)} 条活跃会话（移入回收站 {moved_to_recycle} 条）",
+                    f"完成 {v.value} 全量强制扫描，共索引 {len(full_sessions)} 条活跃会话（移入回收站 {moved_to_recycle} 条）",
                     event="index.vendor_completed",
                     vendor=v.value,
                     duration_ms=(time.perf_counter() - vt0) * 1000.0,
@@ -336,15 +375,16 @@ class HubManager:
             probe_map = bundle.reader.probe_session_fingerprints() or {}
             fp = probe_map.get(session_id, "")
             if fp:
-                db_fps = self.db.get_active_fingerprints(vendor)
-                if db_fps.get(session_id) == fp or self._empty_fp_cache.get((vendor.value, session_id)) == fp:
+                known_fps, _ = self.db.get_known_fingerprints(vendor)
+                if known_fps.get(session_id) == fp:
                     return False
 
             sess = bundle.reader.load_session(session_id)
             if sess and sess.event_count > 0:
                 effective_fp = probe_map.get(sess.id, fp)
                 summary, changed = self.db.upsert_session(sess, source_fingerprint=effective_fp)
-                self._empty_fp_cache.pop((vendor.value, sess.id), None)
+                if effective_fp:
+                    self.db.save_known_fingerprints(vendor, [(sess.id, effective_fp, False)])
                 if changed:
                     log_event(
                         self._logger,
@@ -365,7 +405,7 @@ class HubManager:
                 return changed
 
             if fp:
-                self._empty_fp_cache[(vendor.value, session_id)] = fp
+                self.db.save_known_fingerprints(vendor, [(session_id, fp, True)])
             recycled = self.db.recycle_single_session(vendor, session_id)
             if recycled is not None:
                 log_event(
@@ -396,42 +436,51 @@ class HubManager:
                 self.reindex_all([vendor])
                 return 1
 
-            db_fps = self.db.get_active_fingerprints(vendor)
-            changed_ids = [
+            known_fps, empty_ids = self.db.get_known_fingerprints(vendor)
+            changed_ids = {
                 sid
                 for sid, fp in live_fps.items()
-                if db_fps.get(sid) != fp and self._empty_fp_cache.get((vendor.value, sid)) != fp
-            ]
+                if known_fps.get(sid) != fp
+            }
 
             mutations = 0
-            for sid in changed_ids:
-                fp = live_fps[sid]
-                sess = bundle.reader.load_session(sid)
-                if sess and sess.event_count > 0:
-                    summary, changed = self.db.upsert_session(sess, source_fingerprint=fp)
-                    self._empty_fp_cache.pop((vendor.value, sid), None)
-                    if changed:
-                        mutations += 1
-                        log_event(
-                            self._logger,
-                            logging.INFO,
-                            f"实时目录对账更新会话: {vendor.value}:{sess.id[:12]} ({sess.title[:36]})",
-                            event="realtime.session_upserted",
-                            vendor=vendor.value,
-                            context={"session_id": sess.id, "event_count": sess.event_count},
-                        )
-                        self.event_broker.publish(
-                            "session.upserted",
-                            {
-                                "vendor": vendor.value,
-                                "session_id": sess.id,
-                                "summary": summary.model_dump(),
-                            },
-                        )
-                else:
-                    self._empty_fp_cache[(vendor.value, sid)] = fp
+            fp_updates: list[tuple[str, str, bool]] = []
+            if changed_ids:
+                loaded_map = bundle.reader.load_sessions_by_ids(changed_ids)
+                for sid in sorted(changed_ids):
+                    fp = live_fps[sid]
+                    sess = loaded_map.get(sid)
+                    if sess is not None and sess.event_count > 0:
+                        summary, changed = self.db.upsert_session(sess, source_fingerprint=fp)
+                        empty_ids.discard(sid)
+                        fp_updates.append((sess.id, fp, False))
+                        if changed:
+                            mutations += 1
+                            log_event(
+                                self._logger,
+                                logging.INFO,
+                                f"实时目录对账更新会话: {vendor.value}:{sess.id[:12]} ({sess.title[:36]})",
+                                event="realtime.session_upserted",
+                                vendor=vendor.value,
+                                context={"session_id": sess.id, "event_count": sess.event_count},
+                            )
+                            self.event_broker.publish(
+                                "session.upserted",
+                                {
+                                    "vendor": vendor.value,
+                                    "session_id": sess.id,
+                                    "summary": summary.model_dump(),
+                                },
+                            )
+                    else:
+                        empty_ids.add(sid)
+                        fp_updates.append((sid, fp, True))
 
-            empty_ids = {sid for (vv, sid) in self._empty_fp_cache if vv == vendor.value}
+            self.db.save_known_fingerprints(
+                vendor,
+                fp_updates,
+                prune_live_ids=set(live_fps.keys()),
+            )
             valid_live_ids = set(live_fps.keys()) - empty_ids
             recycled_list = self.db.reconcile_vendor_sessions_detailed(vendor, valid_live_ids)
             for rec_sum in recycled_list:
@@ -655,6 +704,7 @@ class HubManager:
             vendor=vendor.value,
             context={"file_path": file_path, "size_bytes": item.size_bytes},
         )
+        self.invalidate_asset_counts_cache()
         self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["memories"]})
         return item
 
@@ -671,6 +721,7 @@ class HubManager:
             context={"file_path": file_path, "ok": ok},
         )
         if ok:
+            self.invalidate_asset_counts_cache()
             self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["memories"]})
         return ok
 
@@ -707,6 +758,7 @@ class HubManager:
             event="skill.distributed",
             context={"name": name, "targets": [v.value for v in target_vendors], "scope": scope},
         )
+        self.invalidate_asset_counts_cache()
         for v in target_vendors:
             self.event_broker.publish("config.changed", {"vendor": v.value, "categories": ["extensions"]})
         return saved
@@ -724,6 +776,7 @@ class HubManager:
             context={"path": skill_md_path, "ok": ok},
         )
         if ok:
+            self.invalidate_asset_counts_cache()
             self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["extensions"]})
         return ok
 
@@ -746,6 +799,7 @@ class HubManager:
             context={"plugin": plugin_name, "enabled": enabled, "ok": ok},
         )
         if ok:
+            self.invalidate_asset_counts_cache()
             self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["extensions"]})
         return ok
 
@@ -767,6 +821,7 @@ class HubManager:
             event="mcp.distributed",
             context={"name": name, "targets": [v.value for v in target_vendors], "config": config},
         )
+        self.invalidate_asset_counts_cache()
         for v in target_vendors:
             self.event_broker.publish("config.changed", {"vendor": v.value, "categories": ["extensions"]})
         return saved
@@ -783,6 +838,7 @@ class HubManager:
             context={"name": name, "ok": ok},
         )
         if ok:
+            self.invalidate_asset_counts_cache()
             self.event_broker.publish("config.changed", {"vendor": vendor.value, "categories": ["extensions"]})
         return ok
 
@@ -824,6 +880,7 @@ class HubManager:
             event="preferences.instructions_broadcast",
             context={"targets": [v.value for v in target_vendors], "char_len": len(content)},
         )
+        self.invalidate_asset_counts_cache()
         for v in target_vendors:
             self.event_broker.publish(
                 "config.changed",

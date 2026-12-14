@@ -625,6 +625,8 @@ class VendorDirectoryWatcher:
                     context={"session_id": sid, "error": str(exc)},
                 )
 
+        if config_changes:
+            self.hub.invalidate_asset_counts_cache()
         for v, cats in config_changes.items():
             sorted_cats = sorted(cats)
             log_event(

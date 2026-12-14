@@ -67,7 +67,7 @@ def main() -> None:
     srv_thread = threading.Thread(target=server.run, daemon=True)
     srv_thread.start()
 
-    _wait_for_server(f"{api_base}/api/overview")
+    _wait_for_server(f"{api_base}/api/health")
 
     target_url = args.dev_url.strip() or api_base
     if not args.dev_url and not (FRONTEND_DIST_DIR / "index.html").is_file():

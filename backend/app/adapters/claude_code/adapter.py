@@ -128,10 +128,40 @@ class ClaudeCodeAdapter(ComposedAgentAdapter):
             if path.stem == session_id:
                 return self._parse_one(path)
         for path in files:
-            sess = self._parse_one(path)
-            if sess and sess.id == session_id:
-                return sess
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if self._resolve_file_session_id(path, st.st_mtime_ns, st.st_size) == session_id:
+                return self._parse_one(path)
         return None
+
+    def load_sessions_by_ids(self, session_ids: set[str]) -> dict[str, IRSession]:
+        if not session_ids:
+            return {}
+        out: dict[str, IRSession] = {}
+        for path in self.cli_surface.iter_session_files():
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            sid = self._resolve_file_session_id(path, st.st_mtime_ns, st.st_size)
+            if sid not in session_ids and path.stem not in session_ids:
+                continue
+            try:
+                sess = self._parse_one(path)
+                if sess is not None and sess.event_count > 0:
+                    out[sess.id] = sess
+            except Exception as exc:
+                log_event(
+                    _logger,
+                    logging.WARNING,
+                    f"跳过解析异常的 Claude 会话文件 {path.name}: {exc}",
+                    event="adapter.session_parse_skipped",
+                    vendor="claude",
+                    context={"file": str(path), "error": str(exc)},
+                )
+        return out
 
     def write_migrated_session(
         self,

@@ -201,10 +201,16 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        boot_stop = threading.Event()
         if should_watch:
             hub.start_realtime_watcher(debounce_ms=debounce_ms, max_wait_ms=max_wait_ms)
         if should_auto_index:
+            warm_cache_exists = hub.db.has_any_cached_sessions()
+
             def _bg_index() -> None:
+                # Yield CPU & SQLite bandwidth to First Paint when local cache is already populated
+                if warm_cache_exists and boot_stop.wait(timeout=0.75):
+                    return
                 with bind_trace_id(prefix="boot"):
                     try:
                         hub.reindex_all()
@@ -212,15 +218,16 @@ def create_app(
                         log_event(
                             _http_logger,
                             logging.ERROR,
-                            f"启动后台全量扫描异常: {exc}",
+                            f"启动后台增量对账异常: {exc}",
                             event="boot.reindex_failed",
                             exc_info=True,
                         )
 
-            threading.Thread(target=_bg_index, daemon=True).start()
+            threading.Thread(target=_bg_index, name="agenthub-boot-sync", daemon=True).start()
         try:
             yield
         finally:
+            boot_stop.set()
             hub.stop_realtime_watcher()
             log_event(_http_logger, logging.INFO, "AgentHub FastAPI 服务正在关闭", event="server.shutdown")
 

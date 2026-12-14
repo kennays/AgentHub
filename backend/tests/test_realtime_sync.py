@@ -233,7 +233,62 @@ def test_sse_stream_endpoint_handshake(tmp_path: Path) -> None:
         enable_realtime_watch=False,
     )
     client = TestClient(app)
+    h_resp = client.get("/api/health")
+    assert h_resp.status_code == 200 and h_resp.json()["ok"] is True
+
     resp = client.get("/api/events/stream?max_events=1")
     assert resp.status_code == 200
     assert resp.headers["content-type"].startswith("text/event-stream")
     assert '"type": "connected"' in resp.text
+
+
+def test_warm_restart_persists_empty_and_active_fingerprints_with_zero_reparse(tmp_path: Path) -> None:
+    """Verify restarting AgentHub with >10 active sessions AND >10 empty meta files parses 0 files on warm boot."""
+    codex_dir = tmp_path / "codex_warm"
+    claude_dir = tmp_path / "claude_warm"
+    claude_json = tmp_path / ".claude_warm.json"
+    gemini_dir = tmp_path / "gemini_warm"
+    for d in (codex_dir, claude_dir, gemini_dir / "antigravity"):
+        d.mkdir(parents=True, exist_ok=True)
+    claude_json.write_text("{}", encoding="utf-8")
+
+    proj_dir = claude_dir / "projects" / "D--WarmBootProj"
+    # Create 12 active sessions + 12 empty meta-only JSONL files (>8 threshold that previously caused full scan!)
+    for i in range(12):
+        sid = f"aaaa0000-0000-4000-8000-{i:012d}"
+        _write_claude_jsonl(proj_dir / f"{sid}.jsonl", sid, [("user", f"Q {i}"), ("assistant", f"A {i}")])
+    for j in range(12):
+        esid = f"eeee0000-0000-4000-8000-{j:012d}"
+        ep = proj_dir / f"{esid}.jsonl"
+        ep.write_text(json.dumps({"type": "summary", "sessionId": esid}) + "\n", encoding="utf-8")
+
+    db_file = tmp_path / "warm_boot.sqlite"
+    hub1 = HubManager(
+        db_file,
+        codex_adapter=CodexAdapter(codex_home=codex_dir),
+        claude_adapter=ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json),
+        antigravity_adapter=AntigravityAdapter(gemini_home=gemini_dir),
+    )
+    c1 = hub1.reindex_all()
+    assert c1["claude"] == 12
+    ov1 = hub1.get_overview_stats()
+    assert ov1["total_sessions"] == 12
+    assert ov1["sessions_by_vendor"]["claude"] == 12
+
+    # Simulate fresh process restart: brand-new HubManager & Adapter instances on the same SQLite DB!
+    fresh_claude = ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json)
+
+    def _forbid_parse(_path: Path):
+        raise AssertionError("Warm boot must NOT re-parse unchanged session JSONL files!")
+
+    fresh_claude._parse_one = _forbid_parse  # type: ignore[method-assign]
+    hub2 = HubManager(
+        db_file,
+        codex_adapter=CodexAdapter(codex_home=codex_dir),
+        claude_adapter=fresh_claude,
+        antigravity_adapter=AntigravityAdapter(gemini_home=gemini_dir),
+    )
+    assert hub2.db.has_any_cached_sessions() is True
+    c2 = hub2.reindex_all()
+    assert c2["claude"] == 12
+

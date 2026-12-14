@@ -75,27 +75,16 @@ def create_api_router(hub: HubManager) -> APIRouter:
     router = APIRouter(prefix="/api")
 
     # -----------------------------------------------------------------
-    # Overview & Indexing
+    # Health Probe, Overview & Indexing
     # -----------------------------------------------------------------
+    @router.get("/health")
+    def health_probe() -> dict[str, Any]:
+        """Sub-millisecond liveness endpoint for desktop window shell & dev supervisor."""
+        return {"ok": True, "status": "ready"}
+
     @router.get("/overview")
     def get_overview() -> dict[str, Any]:
-        all_sessions = hub.search_sessions(include_subagents=False)
-        by_vendor = {"codex": 0, "claude": 0, "antigravity": 0}
-        projects: set[str] = set()
-        for s in all_sessions:
-            by_vendor[s.vendor.value] = by_vendor.get(s.vendor.value, 0) + 1
-            if s.project_name and s.project_name != "未绑定目录":
-                projects.add(s.project_name)
-        return {
-            "total_sessions": len(all_sessions),
-            "sessions_by_vendor": by_vendor,
-            "recycle_bin_count": hub.db.count_recycle_bin_sessions(),
-            "projects": sorted(projects),
-            "memories_count": len(hub.list_all_memories()),
-            "skills_count": len(hub.list_all_skills()),
-            "plugins_count": len(hub.list_all_plugins()),
-            "mcp_count": len(hub.list_all_mcp_servers()),
-        }
+        return hub.get_overview_stats()
 
     @router.post("/reindex")
     def trigger_reindex(vendor: Vendor | None = None, force: bool = False) -> dict[str, Any]:

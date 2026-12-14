@@ -43,8 +43,6 @@ export function App() {
 
   useEffect(() => {
     loadOverview();
-    const timer = window.setTimeout(loadOverview, 2000);
-    return () => window.clearTimeout(timer);
   }, [loadOverview]);
 
   const overviewDebounceRef = useRef<number | null>(null);

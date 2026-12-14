@@ -123,6 +123,15 @@ class BaseAgentAdapter(ABC):
     def load_session(self, session_id: str) -> IRSession | None:
         """Load full normalized IRSession by session_id."""
 
+    def load_sessions_by_ids(self, session_ids: set[str]) -> dict[str, IRSession]:
+        """Load a subset of sessions efficiently (adapters override to share a single catalog read)."""
+        out: dict[str, IRSession] = {}
+        for sid in session_ids:
+            sess = self.load_session(sid)
+            if sess and sess.event_count > 0:
+                out[sess.id] = sess
+        return out
+
     def probe_session_fingerprints(self) -> dict[str, str] | None:
         """Fast metadata-only stat probe returning `{session_id: fingerprint}` without parsing transcripts.
 
