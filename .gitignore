@@ -1,21 +1,27 @@
-# Byte-compiled / Python
+# Byte-compiled / Python & Test caches
 __pycache__/
 *.py[cod]
-.venv/
-venv/
+.pytest_cache/
 *.egg-info/
-dist/
-build/
+/.venv/
+/venv/
+/dist/
+/build/
+/release/
+/backend/dist/
+/backend/build/
 
-# Node / Frontend
+# Node / Frontend build artifacts
 node_modules/
-frontend/dist/
+/frontend/dist/
 
-# Local reference clones & runtime data
-.oss_refs/
-local/.env.local
-data/
-logs/
+# Root-only local reference clones & runtime data/logs (anchored with `/` so `src/**/logs/` or `src/**/data/` are never ignored!)
+/.oss_refs/
+/local/.env.local
+/data/
+/logs/
+
+# Runtime log & SQLite database files
 *.log
 *.log.*
 *.sqlite
@@ -26,5 +32,5 @@ logs/
 *.db-wal
 
 # IDE
-.idea/
-.vscode/
+/.idea/
+/.vscode/
