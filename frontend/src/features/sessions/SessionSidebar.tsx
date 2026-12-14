@@ -110,6 +110,7 @@ export function SessionSidebar({
             <div
               key={itemKey}
               className={`ah-list-item ${isActive ? "is-active" : ""}`}
+              style={{ contentVisibility: "auto", containIntrinsicSize: "0 76px" }}
               onClick={() => onSelectSession(s)}
             >
               <div className="ah-list-item-top">

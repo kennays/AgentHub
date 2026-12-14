@@ -94,7 +94,7 @@ export function SessionsView({
   }, []);
 
   useEffect(() => {
-    const timer = window.setTimeout(() => {
+    const runFetch = () => {
       hubApi
         .listSessions({ vendor, project, q: query, include_subagents: includeSubagents, scope })
         .then((rows) => {
@@ -103,7 +103,13 @@ export function SessionsView({
         .catch((err: Error) =>
           toast.error(fmt(t.sessions.loadListFailed, { error: err.message })),
         );
-    }, 150);
+    };
+
+    if (!query.trim()) {
+      runFetch();
+      return;
+    }
+    const timer = window.setTimeout(runFetch, 150);
     return () => window.clearTimeout(timer);
   }, [vendor, project, query, includeSubagents, scope, refreshTrigger]);
 
