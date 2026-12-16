@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Loader2, MessageSquare } from "lucide-react";
+import { useEffect, useState } from "react";
 import { hubApi } from "../../api/client";
+import {
+  queryKeys,
+  useSessionDetailQuery,
+  useSessionsQuery,
+} from "../../api/queries";
 import { useRealtimeEvents } from "../../api/realtime";
-import type { SessionDetail, SessionSummary } from "../../api/types";
+import type { SessionSummary } from "../../api/types";
 import { EmptyState, useConfirm, useToast } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
 import { MigrateModal } from "./MigrateModal";
@@ -13,193 +19,81 @@ import { SessionTimeline } from "./SessionTimeline";
 export function SessionsView({
   projects,
   recycleBinCount = 0,
-  refreshTrigger,
-  onMigrated,
 }: {
   projects: string[];
   recycleBinCount?: number;
-  refreshTrigger: number;
-  onMigrated: () => void;
 }) {
   const { t, fmt } = useI18n();
   const toast = useToast();
   const confirm = useConfirm();
+  const qc = useQueryClient();
 
   const [vendor, setVendor] = useState<string>("all");
   const [project, setProject] = useState<string>("");
   const [query, setQuery] = useState<string>("");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   const [includeSubagents, setIncludeSubagents] = useState<boolean>(false);
   const [scope, setScope] = useState<"active" | "recycle_bin">("active");
 
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [selected, setSelected] = useState<SessionDetail | null>(null);
-  const [loadingDetail, setLoadingDetail] = useState<boolean>(false);
-
+  const [selectedRef, setSelectedRef] = useState<{ vendor: string; id: string } | null>(null);
   const [showThinking, setShowThinking] = useState<boolean>(true);
   const [showTools, setShowTools] = useState<boolean>(true);
   const [migOpen, setMigOpen] = useState<boolean>(false);
 
-  const matchesActiveFilters = useCallback(
-    (item: SessionSummary): boolean => {
-      if (scope === "recycle_bin") {
-        if (!item.is_source_deleted) return false;
-      } else if (item.is_source_deleted) {
-        return false;
-      }
-      if (vendor !== "all" && item.vendor !== vendor) return false;
-      if (project && item.project_name !== project) return false;
-      if (scope !== "recycle_bin" && !includeSubagents && item.is_subagent) return false;
-      return true;
-    },
-    [vendor, project, includeSubagents, scope],
-  );
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 150);
+    return () => window.clearTimeout(timer);
+  }, [query]);
 
-  const sortSessionRows = useCallback(
-    (rows: SessionSummary[]): SessionSummary[] => {
-      const copy = [...rows];
-      if (scope === "recycle_bin") {
-        copy.sort((a, b) =>
-          String(b.source_deleted_at || b.updated_at || "").localeCompare(
-            String(a.source_deleted_at || a.updated_at || ""),
-          ),
-        );
-      } else {
-        copy.sort((a, b) =>
-          String(b.updated_at || b.created_at || "").localeCompare(
-            String(a.updated_at || a.created_at || ""),
-          ),
-        );
-      }
-      return copy;
-    },
-    [scope],
-  );
+  const sessionsQuery = useSessionsQuery({
+    vendor,
+    project,
+    q: debouncedQuery,
+    include_subagents: includeSubagents,
+    scope,
+  });
 
-  const fetchListSilently = useCallback(() => {
-    hubApi
-      .listSessions({ vendor, project, q: query, include_subagents: includeSubagents, scope })
-      .then((rows) => {
-        setSessions(rows);
-      })
-      .catch(() => {});
-  }, [vendor, project, query, includeSubagents, scope]);
-
-  const refreshSelectedSilently = useCallback((v: SessionSummary["vendor"], sid: string) => {
-    hubApi
-      .getSession(v, sid)
-      .then((detail) => {
-        setSelected((prev) => (prev && prev.vendor === v && prev.id === sid ? detail : prev));
-      })
-      .catch(() => {});
-  }, []);
+  const detailQuery = useSessionDetailQuery(selectedRef);
+  const sessions = sessionsQuery.data || [];
+  const selected = detailQuery.data || null;
+  const loadingDetail = Boolean(selectedRef) && detailQuery.isPending;
 
   useEffect(() => {
-    const runFetch = () => {
-      hubApi
-        .listSessions({ vendor, project, q: query, include_subagents: includeSubagents, scope })
-        .then((rows) => {
-          setSessions(rows);
-        })
-        .catch((err: Error) =>
-          toast.error(fmt(t.sessions.loadListFailed, { error: err.message })),
-        );
-    };
-
-    if (!query.trim()) {
-      runFetch();
-      return;
+    if (sessionsQuery.error) {
+      toast.error(fmt(t.sessions.loadListFailed, { error: (sessionsQuery.error as Error).message }));
     }
-    const timer = window.setTimeout(runFetch, 150);
-    return () => window.clearTimeout(timer);
-  }, [vendor, project, query, includeSubagents, scope, refreshTrigger]);
+  }, [sessionsQuery.error, fmt, t.sessions.loadListFailed, toast]);
 
-  const searchSyncTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (detailQuery.error) {
+      toast.error(fmt(t.sessions.loadDetailFailed, { error: (detailQuery.error as Error).message }));
+    }
+  }, [detailQuery.error, fmt, t.sessions.loadDetailFailed, toast]);
+
+  // Clear selection only if the open session was permanently purged
   useRealtimeEvents((ev) => {
-    if (ev.type === "session.upserted") {
-      const upSummary = ev.payload.summary;
-      const evVendor = (ev.payload.vendor || upSummary?.vendor) as SessionSummary["vendor"] | undefined;
-      const evSid = ev.payload.session_id || upSummary?.id;
-
-      if (query.trim()) {
-        if (searchSyncTimerRef.current !== null) window.clearTimeout(searchSyncTimerRef.current);
-        searchSyncTimerRef.current = window.setTimeout(fetchListSilently, 280);
-      } else if (upSummary) {
-        setSessions((prev) => {
-          const without = prev.filter((r) => !(r.vendor === upSummary.vendor && r.id === upSummary.id));
-          if (!matchesActiveFilters(upSummary)) {
-            return without;
-          }
-          return sortSessionRows([upSummary, ...without]);
-        });
-      } else {
-        fetchListSilently();
-      }
-
-      if (selected && evVendor && evSid && selected.vendor === evVendor && selected.id === evSid) {
-        refreshSelectedSilently(evVendor, evSid);
-      }
+    if (
+      ev.type === "session.purged" &&
+      selectedRef &&
+      ev.payload.vendor === selectedRef.vendor &&
+      ev.payload.session_id === selectedRef.id
+    ) {
+      setSelectedRef(null);
       return;
     }
-
-    if (ev.type === "session.recycled") {
-      const recSummary = ev.payload.summary;
-      const evVendor = (ev.payload.vendor || recSummary?.vendor) as SessionSummary["vendor"] | undefined;
-      const evSid = ev.payload.session_id || recSummary?.id;
-      if (!evVendor || !evSid) return;
-
-      setSessions((prev) => {
-        const without = prev.filter((r) => !(r.vendor === evVendor && r.id === evSid));
-        if (recSummary && matchesActiveFilters(recSummary)) {
-          return sortSessionRows([recSummary, ...without]);
-        }
-        return without;
-      });
-
-      // Keep open session readable on screen with its Recycle Bin snapshot banner instead of blanking out!
-      if (selected && selected.vendor === evVendor && selected.id === evSid) {
-        setSelected((prev) =>
-          prev
-            ? {
-                ...prev,
-                is_source_deleted: true,
-                source_deleted_at: recSummary?.source_deleted_at || new Date().toISOString(),
-              }
-            : prev,
-        );
-      }
-      return;
-    }
-
-    if (ev.type === "session.purged") {
-      const evVendor = ev.payload.vendor;
-      const evSid = ev.payload.session_id;
-      setSessions((prev) => prev.filter((r) => !(r.vendor === evVendor && r.id === evSid)));
-      if (selected && selected.vendor === evVendor && selected.id === evSid) {
-        setSelected(null);
-      }
-      return;
-    }
-
-    if (ev.type === "recycle_bin.emptied") {
-      if (scope === "recycle_bin") {
-        fetchListSilently();
-      }
-      if (selected?.is_source_deleted) {
-        const targetV = ev.payload.vendor;
-        if (!targetV || targetV === "all" || targetV === selected.vendor) {
-          setSelected(null);
-        }
-      }
-      return;
-    }
-
-    if (ev.type === "index.completed" || ev.type === "reconnected") {
-      fetchListSilently();
-      if (selected) {
-        refreshSelectedSilently(selected.vendor, selected.id);
+    if (ev.type === "recycle_bin.emptied" && selected?.is_source_deleted) {
+      const targetV = ev.payload.vendor;
+      if (!targetV || targetV === "all" || targetV === selected.vendor) {
+        setSelectedRef(null);
       }
     }
   });
+
+  const invalidateAfterMutation = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.overview });
+    void qc.invalidateQueries({ queryKey: queryKeys.sessionLists });
+    void qc.invalidateQueries({ queryKey: queryKeys.migrations });
+  };
 
   const handlePurgeCurrentSession = async () => {
     if (!selected) return;
@@ -213,8 +107,9 @@ export function SessionsView({
     try {
       const res = await hubApi.purgeSession(selected.vendor, selected.id);
       toast.success(fmt(t.sessions.recycleBin.purgedToast, { media: res.reclaimed_media_assets }));
-      setSelected(null);
-      onMigrated();
+      qc.removeQueries({ queryKey: queryKeys.sessionDetail(selected.vendor, selected.id) });
+      setSelectedRef(null);
+      invalidateAfterMutation();
     } catch (e: unknown) {
       toast.error((e as Error).message);
     }
@@ -229,7 +124,7 @@ export function SessionsView({
     });
     if (!ok) return;
     try {
-      const targetVendor = vendor !== "all" ? (vendor as "codex" | "claude" | "antigravity") : undefined;
+      const targetVendor = vendor !== "all" ? vendor : undefined;
       const res = await hubApi.emptyRecycleBin(targetVendor);
       toast.success(
         fmt(t.sessions.recycleBin.emptiedToast, {
@@ -237,23 +132,17 @@ export function SessionsView({
           media: res.reclaimed_media_assets,
         }),
       );
-      setSelected(null);
-      onMigrated();
+      if (selected?.is_source_deleted) {
+        setSelectedRef(null);
+      }
+      invalidateAfterMutation();
     } catch (e: unknown) {
       toast.error((e as Error).message);
     }
   };
 
-  const handleSelectSession = async (s: SessionSummary) => {
-    setLoadingDetail(true);
-    try {
-      const detail = await hubApi.getSession(s.vendor, s.id);
-      setSelected(detail);
-    } catch (e: unknown) {
-      toast.error(fmt(t.sessions.loadDetailFailed, { error: (e as Error).message }));
-    } finally {
-      setLoadingDetail(false);
-    }
+  const handleSelectSession = (s: SessionSummary) => {
+    setSelectedRef({ vendor: s.vendor, id: s.id });
   };
 
   return (
@@ -273,7 +162,7 @@ export function SessionsView({
         recycleBinCount={recycleBinCount}
         onEmptyRecycleBin={handleEmptyRecycleBin}
         sessions={sessions}
-        selectedKey={selected ? `${selected.vendor}:${selected.id}` : null}
+        selectedKey={selectedRef ? `${selectedRef.vendor}:${selectedRef.id}` : null}
         onSelectSession={handleSelectSession}
       />
 
@@ -318,9 +207,7 @@ export function SessionsView({
         open={migOpen}
         session={selected}
         onClose={() => setMigOpen(false)}
-        onMigrated={() => {
-          onMigrated();
-        }}
+        onMigrated={invalidateAfterMutation}
       />
     </>
   );

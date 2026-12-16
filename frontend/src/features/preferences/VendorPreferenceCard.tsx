@@ -58,7 +58,7 @@ export function VendorPreferenceCard({
     } else {
       setExternalPref(pref);
     }
-  }, [pref]);
+  }, [pref, baseline, model, effort, sandbox, approval, isDirty]);
 
   const handleSave = async () => {
     setBusy(true);

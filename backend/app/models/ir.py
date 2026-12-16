@@ -8,16 +8,17 @@ Includes reserved Cloud Sync metadata (`device_id`, `sync_revision`, `content_ha
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated, Any
 
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.core.errors import InvalidRequestError
 from app.models.tool_ir import CanonicalToolInput
 
-
-class Vendor(StrEnum):
-    CODEX = "codex"
-    CLAUDE = "claude"
-    ANTIGRAVITY = "antigravity"
+#: Open vendor identifier (e.g. "codex", "claude", "cursor").
+#: The domain deliberately does NOT enumerate vendors: validity is decided by the runtime
+#: `VendorRegistry`, so adding a vendor never requires touching the domain model.
+VendorId = Annotated[str, StringConstraints(pattern=r"^[a-z][a-z0-9_-]{0,31}$")]
 
 
 class TargetSurface(StrEnum):
@@ -91,7 +92,7 @@ class TokenUsage(FlexibleIRModel):
 
 class IRSessionSummary(FlexibleIRModel):
     id: str
-    vendor: Vendor
+    vendor: VendorId
     title: str
     project_path: str = ""
     project_name: str = ""
@@ -132,7 +133,7 @@ class IRSession(IRSessionSummary):
 
 class IRMemoryItem(FlexibleIRModel):
     id: str
-    vendor: Vendor
+    vendor: VendorId
     scope: str
     project_path: str = ""
     title: str
@@ -147,7 +148,7 @@ class IRMemoryItem(FlexibleIRModel):
 class IRSkill(FlexibleIRModel):
     id: str
     name: str
-    vendor: Vendor
+    vendor: VendorId
     scope: str
     description: str = ""
     dir_path: str
@@ -161,7 +162,7 @@ class IRSkill(FlexibleIRModel):
 class IRPlugin(FlexibleIRModel):
     id: str
     name: str
-    vendor: Vendor
+    vendor: VendorId
     display_name: str = ""
     version: str = ""
     description: str = ""
@@ -174,7 +175,7 @@ class IRPlugin(FlexibleIRModel):
 class IRMcpServer(FlexibleIRModel):
     id: str
     name: str
-    vendor: Vendor
+    vendor: VendorId
     scope: str = "global"
     transport: str = "stdio"
     command: str | None = None
@@ -189,7 +190,7 @@ class IRMcpServer(FlexibleIRModel):
 
 
 class IRVendorPreferences(FlexibleIRModel):
-    vendor: Vendor
+    vendor: VendorId
     config_path: str
     instructions_path: str = ""
     instructions_content: str = ""
@@ -203,9 +204,9 @@ class IRVendorPreferences(FlexibleIRModel):
 
 
 class MigrationRequest(FlexibleIRModel):
-    source_vendor: Vendor
+    source_vendor: VendorId
     source_session_id: str
-    target_vendor: Vendor
+    target_vendor: VendorId
     target_surface: TargetSurface = TargetSurface.BOTH
     target_cwd: str | None = None
     preserve_thinking: bool = True
@@ -214,9 +215,9 @@ class MigrationRequest(FlexibleIRModel):
 
 
 class MigrationResult(FlexibleIRModel):
-    source_vendor: Vendor
+    source_vendor: VendorId
     source_session_id: str
-    target_vendor: Vendor
+    target_vendor: VendorId
     target_surface: TargetSurface = TargetSurface.BOTH
     synced_surfaces: list[str] = Field(default_factory=lambda: ["desktop", "cli"])
     target_session_id: str
@@ -229,3 +230,16 @@ class MigrationResult(FlexibleIRModel):
     external_outputs_relocated: int = 0
     compaction_applied: bool
     warnings: list[str] = Field(default_factory=list)
+
+
+class SameVendorMigrationError(InvalidRequestError):
+    """Raised when a migration targets the vendor it came from (the native client already handles that)."""
+
+
+def ensure_cross_vendor(source_vendor: str, target_vendor: str) -> None:
+    """Domain rule: AgentHub only migrates context *across* vendors."""
+    if str(source_vendor) == str(target_vendor):
+        raise SameVendorMigrationError(
+            f"禁止同厂商迁移（{source_vendor} -> {target_vendor}）：原生客户端已自带续聊与同步能力，"
+            "AgentHub 仅做跨厂商对话上下文迁移。"
+        )

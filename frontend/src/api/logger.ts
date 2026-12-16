@@ -1,8 +1,12 @@
 /**
- * Frontend Trace ID Generator & Global Crash/Rejection Telemetry Bridge.
+ * Frontend Trace ID & Global Crash/Rejection Telemetry Bridge.
  * Forwards uncaught JS exceptions, unhandled Promise rejections, and React ErrorBoundary crashes
  * into AgentHub's unified backend structured log (`agenthub.frontend`), with re-entrancy & rate guards.
  */
+
+import { buildApiHeaders, generateClientTraceId } from "./auth";
+
+export { generateClientTraceId };
 
 const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || "";
 
@@ -10,12 +14,6 @@ let _reporting = false;
 let _installed = false;
 let _recentCount = 0;
 let _windowStart = Date.now();
-
-export function generateClientTraceId(): string {
-  const rand = Math.random().toString(16).slice(2, 10);
-  const ts = (Date.now() & 0xffff).toString(16).padStart(4, "0");
-  return `fe_${ts}${rand}`;
-}
 
 export function reportFrontendLog(payload: {
   level?: "INFO" | "WARNING" | "ERROR";
@@ -36,17 +34,14 @@ export function reportFrontendLog(payload: {
   _reporting = true;
   fetch(`${API_BASE}/api/system/logs/client`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "X-Request-ID": generateClientTraceId(),
-    },
+    headers: buildApiHeaders(),
     body: JSON.stringify({
       level: payload.level || "ERROR",
       event: payload.event,
       message: payload.message,
       stack: payload.stack || "",
       context: {
-        url: window.location.href,
+        url: typeof window !== "undefined" ? window.location.href : "",
         ...(payload.context || {}),
       },
     }),
@@ -75,7 +70,6 @@ export function installGlobalErrorHandlers(): void {
   window.addEventListener("unhandledrejection", (ev: PromiseRejectionEvent) => {
     const reason = ev.reason;
     const msg = reason instanceof Error ? reason.message : String(reason || "Unhandled promise rejection");
-    // Skip already-surfaced API errors carrying `[trace:` to avoid duplicate noise
     if (msg.includes("[trace:")) return;
     reportFrontendLog({
       level: "ERROR",

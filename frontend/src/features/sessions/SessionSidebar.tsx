@@ -2,7 +2,7 @@ import { Brain, Folder, MessageSquare, Minimize2, Trash2, Wrench } from "lucide-
 import type { SessionSummary } from "../../api/types";
 import { Badge, Button, SearchInput, SegmentedControl, Switch, VendorBadge } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 
 export function SessionSidebar({
   vendor,
@@ -40,10 +40,11 @@ export function SessionSidebar({
   onSelectSession: (s: SessionSummary) => void;
 }) {
   const { t, fmt, formatShortTime, normalizeProjectLabel } = useI18n();
+  const vendorIds = useVendorIds();
 
   const vendorOptions = [
     { value: "all", label: t.common.all },
-    ...KNOWN_VENDORS.map((v) => ({ value: v, label: getVendorMeta(v).shortName })),
+    ...vendorIds.map((v) => ({ value: v, label: getVendorMeta(v).shortName })),
   ];
 
   return (

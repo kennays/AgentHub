@@ -10,9 +10,10 @@ from __future__ import annotations
 import argparse
 import logging
 import socket
-import time
 import threading
+import time
 import urllib.request
+
 import uvicorn
 import webview
 

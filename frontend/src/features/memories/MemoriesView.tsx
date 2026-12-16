@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, BookOpen, Code2, Eye, Lock, RefreshCw, Save, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { hubApi } from "../../api/client";
-import { useRealtimeEvents } from "../../api/realtime";
+import { queryKeys, useMemoriesQuery } from "../../api/queries";
 import type { MemoryItem } from "../../api/types";
 import { MarkdownRenderer } from "../../components/MarkdownRenderer";
 import {
@@ -21,10 +22,10 @@ export function MemoriesView() {
   const { t, fmt } = useI18n();
   const toast = useToast();
   const confirm = useConfirm();
+  const qc = useQueryClient();
 
   const [vendor, setVendor] = useState<string>("all");
   const [filter, setFilter] = useState<string>("");
-  const [items, setItems] = useState<MemoryItem[]>([]);
   const [selected, setSelected] = useState<MemoryItem | null>(null);
   const [draft, setDraft] = useState<string>("");
   const [editorMode, setEditorMode] = useState<"edit" | "preview">("edit");
@@ -32,48 +33,38 @@ export function MemoriesView() {
   const [createOpen, setCreateOpen] = useState<boolean>(false);
   const [externalDiskItem, setExternalDiskItem] = useState<MemoryItem | null>(null);
 
+  const memoriesQuery = useMemoriesQuery(vendor);
+  const items = memoriesQuery.data || [];
   const isDirty = Boolean(selected && draft !== selected.content);
 
-  const reload = async () => {
-    const list = await hubApi.listMemories(vendor);
-    setItems(list);
-    return list;
-  };
-
   useEffect(() => {
-    reload().catch((e: Error) => toast.error(e.message));
-  }, [vendor]);
+    if (memoriesQuery.error) {
+      toast.error((memoriesQuery.error as Error).message);
+    }
+  }, [memoriesQuery.error, toast]);
 
-  useRealtimeEvents((ev) => {
-    const isMemEvent =
-      ev.type === "reconnected" ||
-      (ev.type === "config.changed" && ev.payload.categories?.includes("memories"));
-    if (!isMemEvent) return;
-
-    reload()
-      .then((list) => {
-        if (!selected) return;
-        const fresh = list.find((m) => m.file_path === selected.file_path);
-        if (!fresh) {
-          if (!isDirty) {
-            setSelected(null);
-            setDraft("");
-            setExternalDiskItem(null);
-          }
-          return;
-        }
-        if (fresh.content !== selected.content) {
-          if (!isDirty || fresh.content === draft) {
-            setSelected(fresh);
-            setDraft(fresh.content);
-            setExternalDiskItem(null);
-          } else {
-            setExternalDiskItem(fresh);
-          }
-        }
-      })
-      .catch(() => {});
-  });
+  // Reconcile open editor buffer when background SSE invalidation refreshes `items`
+  useEffect(() => {
+    if (!selected || !memoriesQuery.data) return;
+    const fresh = memoriesQuery.data.find((m) => m.file_path === selected.file_path);
+    if (!fresh) {
+      if (!isDirty) {
+        setSelected(null);
+        setDraft("");
+        setExternalDiskItem(null);
+      }
+      return;
+    }
+    if (fresh.content !== selected.content) {
+      if (!isDirty || fresh.content === draft) {
+        setSelected(fresh);
+        setDraft(fresh.content);
+        setExternalDiskItem(null);
+      } else {
+        setExternalDiskItem(fresh);
+      }
+    }
+  }, [memoriesQuery.data, selected, isDirty, draft]);
 
   const filtered = items.filter(
     (m) =>
@@ -82,6 +73,11 @@ export function MemoriesView() {
       m.content.toLowerCase().includes(filter.toLowerCase()) ||
       m.project_path.toLowerCase().includes(filter.toLowerCase()),
   );
+
+  const invalidateMemories = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.memoriesRoot });
+    void qc.invalidateQueries({ queryKey: queryKeys.overview });
+  };
 
   const handleSave = async () => {
     if (!selected || !selected.writable) return;
@@ -92,7 +88,7 @@ export function MemoriesView() {
       setDraft(saved.content);
       setExternalDiskItem(null);
       toast.success(t.memories.savedToast);
-      await reload();
+      invalidateMemories();
     } catch (e: unknown) {
       toast.error(fmt(t.memories.saveFailedToast, { error: (e as Error).message }));
     } finally {
@@ -114,7 +110,7 @@ export function MemoriesView() {
       setSelected(null);
       setDraft("");
       toast.success(t.memories.deletedToast);
-      await reload();
+      invalidateMemories();
     } catch (e: unknown) {
       toast.error(fmt(t.memories.deleteFailedToast, { error: (e as Error).message }));
     }
@@ -258,8 +254,8 @@ export function MemoriesView() {
         open={createOpen}
         items={items}
         onClose={() => setCreateOpen(false)}
-        onCreated={async (created) => {
-          await reload();
+        onCreated={(created) => {
+          invalidateMemories();
           setSelected(created);
           setDraft(created.content);
           setEditorMode("edit");

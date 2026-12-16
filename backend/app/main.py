@@ -1,27 +1,34 @@
-"""AgentHub FastAPI Backend Entrypoint (decoupled API server + structured HTTP tracing + static hosting)."""
+"""AgentHub FastAPI Backend Entrypoint (hardened local security + structured HTTP tracing + static hosting)."""
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import logging
-import os
-import tempfile
 import threading
 import time
+from collections.abc import AsyncIterator, Iterable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import AsyncIterator
 
 import uvicorn
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from app import __version__
+from app.api.errors import register_error_handlers
 from app.api.routes import create_api_router
+from app.api.security import (
+    TOKEN_HEADER,
+    LocalApiSecurityASGIMiddleware,
+    persist_runtime_token,
+    render_bootstrapped_index_html,
+)
+from app.application.hub import HubManager
 from app.core.logging_system import (
-    _is_running_under_pytest,
     bind_trace_id,
     generate_trace_id,
     get_logger,
@@ -29,51 +36,16 @@ from app.core.logging_system import (
     log_event,
     setup_logging,
 )
-from app.services.hub_manager import HubManager
+from app.core.settings import FRONTEND_DIST_DIR, PROJECT_ROOT, AppSettings, SecuritySettings
+from app.vendors.contract import VendorPlugin
 
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
-FRONTEND_DIST_DIR = PROJECT_ROOT / "frontend" / "dist"
 DATA_DIR = PROJECT_ROOT / "data"
 
 _http_logger = get_logger("api.http")
 
 
-def _resolve_default_data_dir() -> Path:
-    raw = os.environ.get("AGENTHUB_DATA_DIR", "").strip()
-    if not raw:
-        if _is_running_under_pytest():
-            return Path(tempfile.gettempdir()) / "agenthub_pytest_data"
-        return DATA_DIR
-    p = Path(raw).expanduser()
-    return p if p.is_absolute() else (PROJECT_ROOT / p)
-
-
-def _default_auto_index() -> bool:
-    raw = os.environ.get("AGENTHUB_AUTO_INDEX_ON_STARTUP", "").strip().lower()
-    if not raw:
-        return not _is_running_under_pytest()
-    return raw not in ("0", "false", "no", "off")
-
-
-def _default_realtime_watch() -> bool:
-    raw = os.environ.get("AGENTHUB_REALTIME_WATCH", "").strip().lower()
-    if not raw:
-        return not _is_running_under_pytest()
-    return raw not in ("0", "false", "no", "off")
-
-
-def _env_positive_int(name: str, default: int, *, minimum: int = 50, maximum: int = 60_000) -> int:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        return max(minimum, min(int(raw), maximum))
-    except ValueError:
-        return default
-
-
 def _slow_request_threshold_ms(method: str, path: str) -> float:
-    """Return per-route latency warning budget (ms) so heavy batch scans are not misclassified as warnings."""
+    """Per-route latency warning budget (ms) so heavy batch operations are not misclassified as warnings."""
     if path in ("/api/reindex", "/api/command"):
         return 120_000.0
     if path == "/api/migrate" or path.endswith("/export"):
@@ -190,25 +162,43 @@ def create_app(
     auto_index_on_startup: bool | None = None,
     enable_realtime_watch: bool | None = None,
     log_dir: Path | None = None,
+    api_token: str | None = None,
+    allowed_origins: Sequence[str] | None = None,
+    plugins: Iterable[VendorPlugin] | None = None,
 ) -> FastAPI:
     setup_logging(log_dir=log_dir, force_reconfigure=log_dir is not None)
-    resolved_data_dir = _resolve_default_data_dir()
-    hub = HubManager(db_path or (resolved_data_dir / "agenthub.sqlite"))
-    should_auto_index = _default_auto_index() if auto_index_on_startup is None else auto_index_on_startup
-    should_watch = _default_realtime_watch() if enable_realtime_watch is None else enable_realtime_watch
-    debounce_ms = _env_positive_int("AGENTHUB_WATCH_DEBOUNCE_MS", 1200, minimum=50, maximum=30_000)
-    max_wait_ms = _env_positive_int("AGENTHUB_WATCH_MAX_WAIT_MS", 5000, minimum=100, maximum=60_000)
+    env_settings = AppSettings.from_env()
+
+    sec = SecuritySettings(
+        allowed_origins=tuple(allowed_origins) if allowed_origins is not None else env_settings.security.allowed_origins,
+        api_token=env_settings.security.api_token if api_token is None else api_token,
+    )
+    resolved_db_path = db_path or env_settings.db_path
+    settings = dataclasses.replace(
+        env_settings,
+        data_dir=resolved_db_path.parent,
+        auto_index_on_startup=(
+            env_settings.auto_index_on_startup if auto_index_on_startup is None else auto_index_on_startup
+        ),
+        realtime_watch=env_settings.realtime_watch if enable_realtime_watch is None else enable_realtime_watch,
+        security=sec,
+    )
+
+    persist_runtime_token(settings.data_dir, settings.security.api_token)
+    hub = HubManager(resolved_db_path, plugins=plugins)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         boot_stop = threading.Event()
-        if should_watch:
-            hub.start_realtime_watcher(debounce_ms=debounce_ms, max_wait_ms=max_wait_ms)
-        if should_auto_index:
+        if settings.realtime_watch:
+            hub.start_realtime_watcher(
+                debounce_ms=settings.watch_debounce_ms,
+                max_wait_ms=settings.watch_max_wait_ms,
+            )
+        if settings.auto_index_on_startup:
             warm_cache_exists = hub.db.has_any_cached_sessions()
 
             def _bg_index() -> None:
-                # Yield CPU & SQLite bandwidth to First Paint when local cache is already populated
                 if warm_cache_exists and boot_stop.wait(timeout=0.75):
                     return
                 with bind_trace_id(prefix="boot"):
@@ -231,16 +221,23 @@ def create_app(
             hub.stop_realtime_watcher()
             log_event(_http_logger, logging.INFO, "AgentHub FastAPI 服务正在关闭", event="server.shutdown")
 
-    app = FastAPI(title="AgentHub API", version="0.2.0", lifespan=lifespan)
-    app.add_middleware(RequestTracingASGIMiddleware)
+    app = FastAPI(title="AgentHub API", version=__version__, lifespan=lifespan)
+    register_error_handlers(app)
+
+    # Inner -> Outer execution order: LocalApiSecurity -> CORSMiddleware -> RequestTracing
+    app.add_middleware(LocalApiSecurityASGIMiddleware, security=settings.security)
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=list(settings.security.allowed_origins),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Request-ID", TOKEN_HEADER],
         expose_headers=["X-Request-ID"],
     )
+    app.add_middleware(RequestTracingASGIMiddleware)
 
+    app.state.settings = settings
+    app.state.api_token = settings.security.api_token
     app.state.hub = hub
     app.include_router(create_api_router(hub))
 
@@ -251,10 +248,11 @@ def create_app(
     def root_entry():
         index_html = FRONTEND_DIST_DIR / "index.html"
         if index_html.is_file():
-            return FileResponse(index_html)
+            return render_bootstrapped_index_html(index_html, settings.security.api_token)
         return JSONResponse(
             {
                 "service": "AgentHub Backend API",
+                "version": __version__,
                 "status": "running",
                 "trace_id": get_trace_id(),
                 "hint": "Frontend dev server runs separately at http://127.0.0.1:5173 (or run `npm run build` in frontend/)",

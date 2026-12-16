@@ -1,27 +1,31 @@
 /**
  * UI-agnostic HTTP Client SDK for AgentHub Backend.
- * Supports configurable base URL (`VITE_API_BASE` or relative `/api`) for
- * desktop local mode, separated Vite dev mode, or future remote/cloud gateway mode.
+ * Attaches `X-Request-ID` + `X-AgentHub-Token` automatically via `./auth`.
  */
 
-import { generateClientTraceId } from "./logger";
+import { buildApiHeaders, generateClientTraceId } from "./auth";
 import type {
+  JobInfo,
   LogLevel,
   LogQueryResponse,
   LogStats,
   McpServerItem,
   MemoryItem,
+  MigrationHistoryEntry,
   MigrationRequest,
   MigrationResult,
   OverviewStats,
+  PathMapping,
   PluginItem,
   PurgeStats,
+  ReindexResponse,
   SchemaDriftNotice,
   SessionDetail,
   SessionSummary,
   SkillItem,
   SystemStatus,
   Vendor,
+  VendorDescriptor,
   VendorPreferences,
 } from "./types";
 
@@ -30,81 +34,90 @@ const API_BASE = (import.meta.env.VITE_API_BASE as string | undefined) || "";
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const reqTraceId = generateClientTraceId();
   const res = await fetch(`${API_BASE}${path}`, {
-    headers: {
-      "Content-Type": "application/json",
-      "X-Request-ID": reqTraceId,
-      ...(init?.headers || {}),
-    },
     ...init,
+    headers: buildApiHeaders(init?.headers, reqTraceId),
   });
   const echoedTrace = res.headers.get("X-Request-ID") || reqTraceId;
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
-      const body = await res.json();
+      const body = (await res.json()) as { detail?: string };
       detail = body.detail || JSON.stringify(body);
     } catch {
-      // ignore
+      // ignore non-JSON error body
     }
     throw new Error(`${detail} [trace:${echoedTrace}]`);
   }
   return res.json() as Promise<T>;
 }
 
+export interface SessionListParams {
+  vendor?: string;
+  project?: string;
+  q?: string;
+  include_subagents?: boolean;
+  scope?: "active" | "recycle_bin" | "all";
+}
+
 export const hubApi = {
+  listVendors: () => requestJson<VendorDescriptor[]>("/api/vendors"),
+
   getOverview: () => requestJson<OverviewStats>("/api/overview"),
 
-  reindex: (vendor?: Vendor) =>
-    requestJson<{
-      ok: boolean;
-      indexed: Record<string, number>;
-      moved_to_recycle_bin?: Record<string, number>;
-      recycle_bin_count?: number;
-    }>(`/api/reindex${vendor ? `?vendor=${vendor}` : ""}`, { method: "POST" }),
+  reindex: (vendor?: Vendor, force = false) => {
+    const sp = new URLSearchParams();
+    if (vendor) sp.set("vendor", vendor);
+    if (force) sp.set("force", "true");
+    const qs = sp.toString();
+    return requestJson<ReindexResponse>(`/api/reindex${qs ? `?${qs}` : ""}`, { method: "POST" });
+  },
 
-  listSessions: (params: {
-    vendor?: string;
-    project?: string;
-    q?: string;
-    include_subagents?: boolean;
-    scope?: "active" | "recycle_bin" | "all";
-  }) => {
+  startReindexJob: (vendor?: Vendor, force = false) => {
+    const sp = new URLSearchParams();
+    if (vendor) sp.set("vendor", vendor);
+    if (force) sp.set("force", "true");
+    const qs = sp.toString();
+    return requestJson<JobInfo>(`/api/jobs/reindex${qs ? `?${qs}` : ""}`, { method: "POST" });
+  },
+
+  getJob: (jobId: string) => requestJson<JobInfo>(`/api/jobs/${encodeURIComponent(jobId)}`),
+
+  listSessions: (params: SessionListParams, signal?: AbortSignal) => {
     const sp = new URLSearchParams();
     if (params.vendor && params.vendor !== "all") sp.set("vendor", params.vendor);
     if (params.project) sp.set("project", params.project);
     if (params.q) sp.set("q", params.q);
     if (params.include_subagents) sp.set("include_subagents", "true");
     if (params.scope && params.scope !== "active") sp.set("scope", params.scope);
-    return requestJson<SessionSummary[]>(`/api/sessions?${sp.toString()}`);
+    return requestJson<SessionSummary[]>(`/api/sessions?${sp.toString()}`, { signal });
   },
 
-  getSession: (vendor: Vendor, sessionId: string, refresh = false) =>
+  getSession: (vendor: Vendor, sessionId: string, refresh = false, signal?: AbortSignal) =>
     requestJson<SessionDetail>(
-      `/api/sessions/${vendor}/${encodeURIComponent(sessionId)}${refresh ? "?refresh=true" : ""}`,
+      `/api/sessions/${encodeURIComponent(vendor)}/${encodeURIComponent(sessionId)}${refresh ? "?refresh=true" : ""}`,
+      { signal },
     ),
 
   eventsStreamUrl: () => `${API_BASE}/api/events/stream`,
 
   purgeSession: (vendor: Vendor, sessionId: string) =>
     requestJson<PurgeStats>(
-      `/api/sessions/${vendor}/${encodeURIComponent(sessionId)}`,
+      `/api/sessions/${encodeURIComponent(vendor)}/${encodeURIComponent(sessionId)}`,
       { method: "DELETE" },
     ),
 
   emptyRecycleBin: (vendor?: Vendor) =>
     requestJson<PurgeStats>(
-      `/api/recycle-bin${vendor ? `?vendor=${vendor}` : ""}`,
+      `/api/recycle-bin${vendor ? `?vendor=${encodeURIComponent(vendor)}` : ""}`,
       { method: "DELETE" },
     ),
 
   exportUrl: (vendor: Vendor, sessionId: string, fmt: "md" | "json" | "zip") =>
-    `${API_BASE}/api/sessions/${vendor}/${encodeURIComponent(sessionId)}/export?fmt=${fmt}`,
+    `${API_BASE}/api/sessions/${encodeURIComponent(vendor)}/${encodeURIComponent(sessionId)}/export?fmt=${fmt}`,
 
-  mediaAssetUrl: (assetId: string) =>
-    `${API_BASE}/api/media/${encodeURIComponent(assetId)}`,
+  mediaAssetUrl: (assetId: string) => `${API_BASE}/api/media/${encodeURIComponent(assetId)}`,
 
-  localMediaUrl: (localPath: string) =>
-    `${API_BASE}/api/local-media?path=${encodeURIComponent(localPath)}`,
+  localMediaUrl: (localPath: string) => `${API_BASE}/api/local-media?path=${encodeURIComponent(localPath)}`,
 
   migrateSession: (req: MigrationRequest) =>
     requestJson<MigrationResult>("/api/migrate", {
@@ -112,11 +125,11 @@ export const hubApi = {
       body: JSON.stringify(req),
     }),
 
-  listMigrations: () => requestJson<MigrationResult[]>("/api/migrations"),
+  listMigrations: () => requestJson<MigrationHistoryEntry[]>("/api/migrations"),
 
   listMemories: (vendor?: string) =>
     requestJson<MemoryItem[]>(
-      vendor && vendor !== "all" ? `/api/memories?vendor=${vendor}` : "/api/memories",
+      vendor && vendor !== "all" ? `/api/memories?vendor=${encodeURIComponent(vendor)}` : "/api/memories",
     ),
 
   saveMemory: (vendor: Vendor, file_path: string, content: string) =>
@@ -127,7 +140,7 @@ export const hubApi = {
 
   deleteMemory: (vendor: Vendor, file_path: string) =>
     requestJson<{ ok: boolean }>(
-      `/api/memories?vendor=${vendor}&file_path=${encodeURIComponent(file_path)}`,
+      `/api/memories?vendor=${encodeURIComponent(vendor)}&file_path=${encodeURIComponent(file_path)}`,
       { method: "DELETE" },
     ),
 
@@ -141,7 +154,7 @@ export const hubApi = {
 
   deleteSkill: (vendor: Vendor, skill_md_path: string) =>
     requestJson<{ ok: boolean }>(
-      `/api/skills?vendor=${vendor}&skill_md_path=${encodeURIComponent(skill_md_path)}`,
+      `/api/skills?vendor=${encodeURIComponent(vendor)}&skill_md_path=${encodeURIComponent(skill_md_path)}`,
       { method: "DELETE" },
     ),
 
@@ -163,14 +176,14 @@ export const hubApi = {
 
   deleteMcpServer: (vendor: Vendor, name: string) =>
     requestJson<{ ok: boolean }>(
-      `/api/mcp?vendor=${vendor}&name=${encodeURIComponent(name)}`,
+      `/api/mcp?vendor=${encodeURIComponent(vendor)}&name=${encodeURIComponent(name)}`,
       { method: "DELETE" },
     ),
 
   getPreferences: () => requestJson<Record<Vendor, VendorPreferences>>("/api/preferences"),
 
   updateVendorPreferences: (vendor: Vendor, updates: Record<string, unknown>) =>
-    requestJson<VendorPreferences>(`/api/preferences/${vendor}`, {
+    requestJson<VendorPreferences>(`/api/preferences/${encodeURIComponent(vendor)}`, {
       method: "POST",
       body: JSON.stringify({ updates }),
     }),
@@ -189,12 +202,12 @@ export const hubApi = {
     ),
 
   reloadToolSpecs: () =>
-    requestJson<Record<string, unknown>>("/api/system/reload-tool-specs", {
+    requestJson<{ ok: boolean }>("/api/system/reload-tool-specs", {
       method: "POST",
     }),
 
   savePathMappings: (mappings: Array<{ label: string; remote_prefix: string; local_prefix: string }>) =>
-    requestJson("/api/system/path-mappings", {
+    requestJson<PathMapping[]>("/api/system/path-mappings", {
       method: "POST",
       body: JSON.stringify(mappings),
     }),
@@ -220,7 +233,7 @@ export const hubApi = {
   },
 
   setLogLevel: (level: LogLevel) =>
-    requestJson<{ ok: boolean; level: LogLevel; stats: LogStats }>("/api/system/logs/level", {
+    requestJson<{ ok: boolean; level: string; stats: LogStats }>("/api/system/logs/level", {
       method: "POST",
       body: JSON.stringify({ level }),
     }),

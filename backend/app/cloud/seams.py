@@ -3,24 +3,16 @@
 Provides clean extension contracts for future evolution:
 1. Paid Tier / Entitlements (`EntitlementProvider` - Free vs Pro/Team cloud capabilities)
 2. Multi-Device Cloud Sync (`CloudSyncTransport` - push/pull encrypted IR deltas across Win/Mac)
-3. Unified Serializable Command Bus (`ActionCommandBus` - allows local desktop UI today AND
-   future cloud-relayed mobile app commands tomorrow to execute through one audited pipeline).
+(The serializable command bus lives in `app.application.commands`.)
 """
 
 from __future__ import annotations
 
-import logging
-import threading
-import time
 from abc import ABC, abstractmethod
-from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any, Callable
+from typing import Any
+
 from pydantic import BaseModel, Field
-
-from app.core.logging_system import get_logger, log_event
-
-_cmd_logger = get_logger("command_bus")
 
 
 class PlanTier(StrEnum):
@@ -100,17 +92,6 @@ class CloudSyncTransport(ABC):
         raise PermissionError("云端媒体对象存储同步尚未启用（需登录并开启 Cloud Pro 协同服务）。")
 
 
-class RemoteCommandEnvelope(BaseModel):
-    """Serializable action envelope usable by Local UI, REST API, or future Mobile Remote Relay."""
-
-    command_id: str
-    action: str               # e.g. "session.migrate", "skill.distribute", "session.reindex"
-    payload: dict[str, Any] = Field(default_factory=dict)
-    origin: str = "local_ui"  # "local_ui" | "rest_api" | "remote_mobile" | "cloud_job"
-    requested_at: str = Field(
-        default_factory=lambda: datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    )
-
 
 class LocalFreeEntitlementProvider(EntitlementProvider):
     """Default offline provider: all local features active; cloud features reserved for future login."""
@@ -143,70 +124,3 @@ class NoopCloudSyncTransport(CloudSyncTransport):
 
     def pull_deltas(self, entity_type: str, since_cursor: str = "") -> SyncDeltaBatch:
         raise PermissionError("云端多机同步尚未启用（需登录并开启 Cloud Pro 协同服务）。")
-
-
-class ActionCommandBus:
-    """Decoupled command dispatcher so local desktop UI and future mobile remote triggers share 1 pipeline."""
-
-    def __init__(self, entitlements: EntitlementProvider) -> None:
-        self.entitlements = entitlements
-        self._handlers: dict[str, Callable[[dict[str, Any]], Any]] = {}
-        self._audit_log: list[dict[str, Any]] = []
-        self._lock = threading.Lock()
-
-    def register(self, action: str, handler: Callable[[dict[str, Any]], Any]) -> None:
-        self._handlers[action] = handler
-
-    def dispatch(self, envelope: RemoteCommandEnvelope) -> Any:
-        t0 = time.perf_counter()
-        if envelope.origin == "remote_mobile" and not self.entitlements.has_feature(
-            CloudFeature.REMOTE_MOBILE_DISPATCH
-        ):
-            log_event(
-                _cmd_logger,
-                logging.WARNING,
-                f"拦截未授权的移动端远程指令: {envelope.action}",
-                event="command_bus.blocked_entitlement",
-                context={"command_id": envelope.command_id, "action": envelope.action, "origin": envelope.origin},
-            )
-            raise PermissionError("远程移动端操控需要启用云协同订阅权限 (REMOTE_MOBILE_DISPATCH)。")
-
-        handler = self._handlers.get(envelope.action)
-        if handler is None:
-            log_event(
-                _cmd_logger,
-                logging.WARNING,
-                f"收到未知指令动作: {envelope.action}",
-                event="command_bus.unknown_action",
-                context={"command_id": envelope.command_id, "origin": envelope.origin},
-            )
-            raise ValueError(f"未知的指令动作: {envelope.action}")
-
-        result = handler(envelope.payload)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        log_event(
-            _cmd_logger,
-            logging.INFO,
-            f"指令执行成功: {envelope.action} (origin={envelope.origin})",
-            event="command_bus.executed",
-            duration_ms=elapsed_ms,
-            context={"command_id": envelope.command_id, "action": envelope.action, "origin": envelope.origin},
-        )
-        with self._lock:
-            self._audit_log.append(
-                {
-                    "command_id": envelope.command_id,
-                    "action": envelope.action,
-                    "origin": envelope.origin,
-                    "requested_at": envelope.requested_at,
-                    "duration_ms": round(elapsed_ms, 2),
-                    "status": "ok",
-                }
-            )
-            if len(self._audit_log) > 200:
-                self._audit_log = self._audit_log[-200:]
-        return result
-
-    def recent_audit_log(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return list(reversed(self._audit_log))

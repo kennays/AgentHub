@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
   ChevronRight,
   Download,
@@ -24,7 +24,7 @@ import {
   type BadgeTone,
 } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 
 function levelTone(level: string): BadgeTone {
   switch (level.toUpperCase()) {
@@ -43,6 +43,7 @@ function levelTone(level: string): BadgeTone {
 export function LogsView({ active = true }: { active?: boolean }) {
   const { t, fmt, formatBytes } = useI18n();
   const toast = useToast();
+  const vendorIds = useVendorIds();
 
   const [stats, setStats] = useState<LogStats | null>(null);
   const [entries, setEntries] = useState<LogEntry[]>([]);
@@ -51,6 +52,7 @@ export function LogsView({ active = true }: { active?: boolean }) {
   const [vendorFilter, setVendorFilter] = useState<string>("all");
   const [traceFilter, setTraceFilter] = useState<string>("");
   const [query, setQuery] = useState<string>("");
+  const [debouncedQuery, setDebouncedQuery] = useState<string>("");
   const [source, setSource] = useState<"memory" | "file">("memory");
   const [autoRefresh, setAutoRefresh] = useState<boolean>(true);
   const [loading, setLoading] = useState<boolean>(false);
@@ -67,14 +69,19 @@ export function LogsView({ active = true }: { active?: boolean }) {
     { key: "agenthub.command_bus", label: t.logs.modules.commandBus },
   ];
 
-  const fetchLogs = async () => {
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query), 220);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
+  const fetchLogs = useCallback(async () => {
     setLoading(true);
     try {
       const res = await hubApi.getLogs({
         level: levelFilter,
         logger_prefix: moduleFilter,
         vendor: vendorFilter,
-        q: query,
+        q: debouncedQuery,
         trace_id: traceFilter,
         limit: 250,
         source,
@@ -86,22 +93,19 @@ export function LogsView({ active = true }: { active?: boolean }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, [levelFilter, moduleFilter, vendorFilter, debouncedQuery, traceFilter, source, toast, fmt, t.logs.loadFailedToast]);
 
   useEffect(() => {
-    fetchLogs();
-  }, [levelFilter, moduleFilter, vendorFilter, traceFilter, source]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(fetchLogs, 220);
-    return () => window.clearTimeout(timer);
-  }, [query]);
+    void fetchLogs();
+  }, [fetchLogs]);
 
   useEffect(() => {
     if (!active || !autoRefresh) return;
-    const timer = window.setInterval(fetchLogs, 2800);
+    const timer = window.setInterval(() => {
+      void fetchLogs();
+    }, 2800);
     return () => window.clearInterval(timer);
-  }, [active, autoRefresh, levelFilter, moduleFilter, vendorFilter, traceFilter, query, source]);
+  }, [active, autoRefresh, fetchLogs]);
 
   const handleLevelChange = async (nextLevel: LogLevel) => {
     try {
@@ -272,7 +276,7 @@ export function LogsView({ active = true }: { active?: boolean }) {
               onChange={(e) => setVendorFilter(e.target.value)}
             >
               <option value="all">{t.logs.filters.allVendors}</option>
-              {KNOWN_VENDORS.map((v) => (
+              {vendorIds.map((v) => (
                 <option key={v} value={v}>
                   {getVendorMeta(v).name}
                 </option>

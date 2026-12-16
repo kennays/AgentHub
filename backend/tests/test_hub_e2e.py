@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+
 import pytest
 
-from app.adapters.antigravity import AntigravityAdapter
-from app.adapters.claude_code import ClaudeCodeAdapter
-from app.adapters.codex import CodexAdapter
-from app.models.ir import EventKind, MigrationRequest, Vendor
-from app.services.exporter import build_session_zip_bundle, render_session_markdown
-from app.services.hub_manager import HubManager
+from app.application.exporter import build_session_zip_bundle, render_session_markdown
+from app.application.hub import HubManager
+from app.models.ir import EventKind, MigrationRequest
+from app.vendors.antigravity import AntigravityAdapter
+from app.vendors.claude_code import ClaudeCodeAdapter
+from app.vendors.codex import CodexAdapter
+from app.vendors.ids import BuiltinVendor
 
 
 def test_live_readonly_discovery_and_fts5_index(tmp_path: Path) -> None:
@@ -54,7 +56,7 @@ def test_live_readonly_discovery_and_fts5_index(tmp_path: Path) -> None:
 
 def test_same_vendor_migration_is_strictly_rejected(tmp_path: Path) -> None:
     hub = HubManager(tmp_path / "hub.sqlite")
-    for v in (Vendor.CODEX, Vendor.CLAUDE, Vendor.ANTIGRAVITY):
+    for v in (BuiltinVendor.CODEX, BuiltinVendor.CLAUDE, BuiltinVendor.ANTIGRAVITY):
         with pytest.raises(ValueError, match="禁止同厂商迁移"):
             hub.migrate_session(
                 MigrationRequest(
@@ -71,19 +73,19 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
     hub.reindex_all()
 
     # Pick one rich real session (with tool calls or thinking) per vendor
-    picked: dict[Vendor, str] = {}
-    for v in (Vendor.CODEX, Vendor.CLAUDE, Vendor.ANTIGRAVITY):
+    picked: dict[str, str] = {}
+    for v in (BuiltinVendor.CODEX, BuiltinVendor.CLAUDE, BuiltinVendor.ANTIGRAVITY):
         candidates = hub.search_sessions(vendor=v.value, include_subagents=False)
         rich = [c for c in candidates if c.message_count >= 2 and (c.tool_call_count > 0 or c.thinking_count > 0)]
         picked[v] = (rich[0] if rich else candidates[0]).id
 
     pairs = [
-        (Vendor.CLAUDE, Vendor.CODEX),
-        (Vendor.CLAUDE, Vendor.ANTIGRAVITY),
-        (Vendor.CODEX, Vendor.CLAUDE),
-        (Vendor.CODEX, Vendor.ANTIGRAVITY),
-        (Vendor.ANTIGRAVITY, Vendor.CLAUDE),
-        (Vendor.ANTIGRAVITY, Vendor.CODEX),
+        (BuiltinVendor.CLAUDE, BuiltinVendor.CODEX),
+        (BuiltinVendor.CLAUDE, BuiltinVendor.ANTIGRAVITY),
+        (BuiltinVendor.CODEX, BuiltinVendor.CLAUDE),
+        (BuiltinVendor.CODEX, BuiltinVendor.ANTIGRAVITY),
+        (BuiltinVendor.ANTIGRAVITY, BuiltinVendor.CLAUDE),
+        (BuiltinVendor.ANTIGRAVITY, BuiltinVendor.CODEX),
     ]
 
     for src_v, dst_v in pairs:
@@ -112,15 +114,15 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
         assert res.events_migrated > 0
 
         # Re-parse migrated artifact using a sandboxed target adapter to prove structural validity!
-        if dst_v == Vendor.CLAUDE:
+        if dst_v == BuiltinVendor.CLAUDE:
             re_adapter = ClaudeCodeAdapter(claude_home=sandbox_dir)
             re_loaded = re_adapter.load_session(res.target_session_id)
             assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
-        elif dst_v == Vendor.CODEX:
+        elif dst_v == BuiltinVendor.CODEX:
             re_adapter_x = CodexAdapter(codex_home=sandbox_dir)
             re_loaded = re_adapter_x.load_session(res.target_session_id)
             assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
-        elif dst_v == Vendor.ANTIGRAVITY:
+        elif dst_v == BuiltinVendor.ANTIGRAVITY:
             # Verify generated SQLite DB integrity check & Antigravity 2.39.0 user_version=1 initialization!
             conn = sqlite3.connect(res.target_path)
             assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
@@ -146,7 +148,7 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
             assert re_loaded is not None and (re_loaded.message_count > 0 or re_loaded.compaction_count > 0)
 
     # Also verify Markdown & ZIP exporter
-    sample_sess = hub.get_session(Vendor.ANTIGRAVITY, picked[Vendor.ANTIGRAVITY])
+    sample_sess = hub.get_session(BuiltinVendor.ANTIGRAVITY, picked[BuiltinVendor.ANTIGRAVITY])
     assert sample_sess is not None
     md = render_session_markdown(sample_sess)
     assert sample_sess.title in md
@@ -157,10 +159,12 @@ def test_all_6_cross_vendor_migrations_and_roundtrip_parse(tmp_path: Path) -> No
 def test_vendor_upgrade_forward_compatibility_and_architecture_seams(tmp_path: Path) -> None:
     """Verify future vendor schema additions (new blocks/fields), macOS adapter, and Cloud/Mobile Command Bus gates."""
     import json
+
     from fastapi.testclient import TestClient
+
     from app.core.schema_tolerant import DRIFT_REGISTRY
+    from app.infra.platform import MacOSPlatform
     from app.main import create_app
-    from app.platform.os_adapter import MacOSPlatformAdapter
 
     DRIFT_REGISTRY.clear()
 
@@ -208,7 +212,7 @@ def test_vendor_upgrade_forward_compatibility_and_architecture_seams(tmp_path: P
         "\n".join(json.dumps(r) for r in future_records) + "\n", encoding="utf-8"
     )
 
-    c_adapter = ClaudeCodeAdapter(claude_home=claude_dir, platform_adapter=MacOSPlatformAdapter())
+    c_adapter = ClaudeCodeAdapter(claude_home=claude_dir, platform_adapter=MacOSPlatform())
     parsed = c_adapter.load_session("11111111-2222-4333-8444-555555555555")
     assert parsed is not None
     assert parsed.extension_count == 1
@@ -225,14 +229,14 @@ def test_vendor_upgrade_forward_compatibility_and_architecture_seams(tmp_path: P
     assert "unknown_fields" in drift_kinds
     assert "unmapped_tool_name" in drift_kinds
 
-    # 2. Verify macOS PlatformAdapter builds POSIX resume commands
-    mac = MacOSPlatformAdapter()
-    mac_cmd = mac.build_resume_command("codex", "abc-123", Path("/Users/dev/proj"))
-    assert "cd '/Users/dev/proj' && codex resume abc-123" == mac_cmd
+    # 2. Verify macOS OSPlatform + plugin resume_command build POSIX shell commands
+    mac_codex = CodexAdapter(codex_home=tmp_path / "mac_codex", platform_adapter=MacOSPlatform())
+    mac_cmd = mac_codex.resume_command("abc-123", Path("/Users/dev/my proj"))
+    assert mac_cmd == "cd '/Users/dev/my proj' && codex resume abc-123"
 
     # 3. Verify Remote Mobile Command Bus entitlement gate via FastAPI
     app = create_app(tmp_path / "gate.sqlite", auto_index_on_startup=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-AgentHub-Token": app.state.api_token})
     resp_blocked = client.post(
         "/api/command",
         json={"action": "session.reindex", "payload": {}, "origin": "remote_mobile"},
@@ -249,11 +253,12 @@ def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> N
     """Verify migrated conversations register into Codex Desktop, Antigravity Desktop, and Claude Desktop catalog DBs."""
     import json
     import uuid
+
     from app.models.ir import IREvent, IRSession, Role
 
     synthetic_agy = IRSession(
         id="99999999-8888-4777-8666-555555555555",
-        vendor=Vendor.ANTIGRAVITY,
+        vendor=BuiltinVendor.ANTIGRAVITY,
         title="Desktop GUI Visibility Verification",
         project_path="",
         created_at="2026-12-10T03:00:00Z",
@@ -340,9 +345,9 @@ def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> N
     mig_codex = codex_adapter.write_migrated_session(
         synthetic_agy,
         MigrationRequest(
-            source_vendor=Vendor.ANTIGRAVITY,
+            source_vendor=BuiltinVendor.ANTIGRAVITY,
             source_session_id=synthetic_agy.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
             custom_title="[Antigravity→Codex] Desktop GUI Visibility Verification",
         ),
         target_home_override=codex_sandbox,
@@ -397,14 +402,14 @@ def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> N
     asum.commit()
     asum.close()
 
-    synthetic_codex = synthetic_agy.model_copy(update={"vendor": Vendor.CODEX})
+    synthetic_codex = synthetic_agy.model_copy(update={"vendor": BuiltinVendor.CODEX})
     agy_adapter = AntigravityAdapter(gemini_home=agy_gem_sandbox)
     mig_agy = agy_adapter.write_migrated_session(
         synthetic_codex,
         MigrationRequest(
-            source_vendor=Vendor.CODEX,
+            source_vendor=BuiltinVendor.CODEX,
             source_session_id=synthetic_codex.id,
-            target_vendor=Vendor.ANTIGRAVITY,
+            target_vendor=BuiltinVendor.ANTIGRAVITY,
             custom_title="[Codex→Antigravity] Summary FTS Check",
         ),
         target_home_override=agy_home,
@@ -429,9 +434,9 @@ def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> N
     mig_claude = claude_adapter.write_migrated_session(
         synthetic_agy,
         MigrationRequest(
-            source_vendor=Vendor.ANTIGRAVITY,
+            source_vendor=BuiltinVendor.ANTIGRAVITY,
             source_session_id=synthetic_agy.id,
-            target_vendor=Vendor.CLAUDE,
+            target_vendor=BuiltinVendor.CLAUDE,
             custom_title="[Antigravity→Claude] History Index Check",
         ),
         target_home_override=claude_sandbox,
@@ -444,45 +449,47 @@ def test_desktop_gui_sqlite_catalog_and_search_registration(tmp_path: Path) -> N
 
 
 def test_forked_cli_and_desktop_surface_layer_separation(tmp_path: Path) -> None:
-    """Ensure every vendor adapter strictly separates CLI surface, Desktop surface, and ConfigStore classes."""
-    from app.adapters.base import (
-        BaseSessionSurface,
-        BaseVendorConfigStore,
-        ComposedAgentAdapter,
+    """Ensure every vendor plugin separates CLI surface, Desktop surface, ConfigStore, ToolCodec, and Descriptor."""
+    from app.vendors.contract import (
         SurfaceKind,
+        VendorConfigStore,
+        VendorPlugin,
     )
+    from app.vendors.tool_codec import BaseVendorToolCodec
 
     hub = HubManager(tmp_path / "layered.sqlite")
-    for v in (Vendor.CODEX, Vendor.CLAUDE, Vendor.ANTIGRAVITY):
-        bundle = hub.registry.get(v)
-        adapter = bundle.reader
-        assert isinstance(adapter, ComposedAgentAdapter)
-        assert isinstance(bundle.cli_surface, BaseSessionSurface)
-        assert isinstance(bundle.desktop_surface, BaseSessionSurface)
-        assert isinstance(bundle.memories, BaseVendorConfigStore)
-        assert bundle.cli_surface.surface == SurfaceKind.CLI
-        assert bundle.desktop_surface.surface == SurfaceKind.DESKTOP
-        assert type(bundle.cli_surface) is not type(bundle.desktop_surface)
-        assert type(bundle.cli_surface) is not type(adapter)
-        assert type(bundle.desktop_surface) is not type(adapter)
+    for v in (BuiltinVendor.CODEX, BuiltinVendor.CLAUDE, BuiltinVendor.ANTIGRAVITY):
+        plugin = hub.registry.get(v)
+        assert isinstance(plugin, VendorPlugin)
+        assert plugin.descriptor.id == v.value
+        assert isinstance(plugin.config, VendorConfigStore)
+        assert isinstance(plugin.tool_codec, BaseVendorToolCodec)
+        cli_surface = plugin.cli_surface
+        desktop_surface = plugin.desktop_surface
+        assert cli_surface.surface == SurfaceKind.CLI
+        assert desktop_surface.surface == SurfaceKind.DESKTOP
+        assert type(cli_surface) is not type(desktop_surface)
+        assert type(cli_surface) is not type(plugin)
+        assert type(desktop_surface) is not type(plugin)
 
 
 def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
     """Verify target_surface defaults to BOTH and strictly isolates CLI-only vs Desktop-only writes."""
     import json
+
     from app.models.ir import IREvent, IRSession, Role, TargetSurface
 
     # Default must be BOTH
     default_req = MigrationRequest(
-        source_vendor=Vendor.ANTIGRAVITY,
+        source_vendor=BuiltinVendor.ANTIGRAVITY,
         source_session_id="src-1",
-        target_vendor=Vendor.CODEX,
+        target_vendor=BuiltinVendor.CODEX,
     )
     assert default_req.target_surface == TargetSurface.BOTH
 
     src_agy = IRSession(
         id="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
-        vendor=Vendor.ANTIGRAVITY,
+        vendor=BuiltinVendor.ANTIGRAVITY,
         title="Surface Selective Sync Test",
         created_at="2026-12-10T05:00:00Z",
         updated_at="2026-12-10T05:01:00Z",
@@ -507,9 +514,9 @@ def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
     res_codex_cli = codex_adapter.write_migrated_session(
         src_agy,
         MigrationRequest(
-            source_vendor=Vendor.ANTIGRAVITY,
+            source_vendor=BuiltinVendor.ANTIGRAVITY,
             source_session_id=src_agy.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
             target_surface=TargetSurface.CLI,
         ),
         target_home_override=codex_home,
@@ -524,9 +531,9 @@ def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
     res_codex_desk = codex_adapter.write_migrated_session(
         src_agy,
         MigrationRequest(
-            source_vendor=Vendor.ANTIGRAVITY,
+            source_vendor=BuiltinVendor.ANTIGRAVITY,
             source_session_id=src_agy.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
             target_surface=TargetSurface.DESKTOP,
         ),
         target_home_override=codex_home,
@@ -541,14 +548,14 @@ def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
     agy_gem = tmp_path / "agy_surf_gem"
     agy_home = agy_gem / "antigravity"
     agy_home.mkdir(parents=True)
-    src_codex = src_agy.model_copy(update={"vendor": Vendor.CODEX})
+    src_codex = src_agy.model_copy(update={"vendor": BuiltinVendor.CODEX})
     agy_adapter = AntigravityAdapter(gemini_home=agy_gem)
     res_agy_cli = agy_adapter.write_migrated_session(
         src_codex,
         MigrationRequest(
-            source_vendor=Vendor.CODEX,
+            source_vendor=BuiltinVendor.CODEX,
             source_session_id=src_codex.id,
-            target_vendor=Vendor.ANTIGRAVITY,
+            target_vendor=BuiltinVendor.ANTIGRAVITY,
             target_surface=TargetSurface.CLI,
         ),
         target_home_override=agy_home,
@@ -568,9 +575,9 @@ def test_target_surface_selective_sync_modes(tmp_path: Path) -> None:
     res_claude_desk = claude_adapter.write_migrated_session(
         src_agy,
         MigrationRequest(
-            source_vendor=Vendor.ANTIGRAVITY,
+            source_vendor=BuiltinVendor.ANTIGRAVITY,
             source_session_id=src_agy.id,
-            target_vendor=Vendor.CLAUDE,
+            target_vendor=BuiltinVendor.CLAUDE,
             target_surface=TargetSurface.DESKTOP,
             target_cwd=str(tmp_path / "cproj"),
         ),
@@ -588,13 +595,15 @@ def test_structured_logging_redaction_trace_and_diagnostic_bundle(tmp_path: Path
     import io
     import logging
     import zipfile
+
     from fastapi.testclient import TestClient
+
     from app.core.logging_system import get_logger, log_event
     from app.main import create_app
 
     sandbox_logs = tmp_path / "logs_e2e"
     app = create_app(tmp_path / "log_test.sqlite", auto_index_on_startup=False, log_dir=sandbox_logs)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-AgentHub-Token": app.state.api_token})
 
     # 1. Verify X-Request-ID header echo & correlation
     custom_tid = "fe_testtrace99"

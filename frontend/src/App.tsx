@@ -1,7 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useState } from "react";
 import { hubApi } from "./api/client";
-import { useRealtimeEvents } from "./api/realtime";
-import type { OverviewStats } from "./api/types";
+import {
+  queryKeys,
+  useOverviewQuery,
+  useRealtimeQueryBridge,
+  useVendorsQuery,
+} from "./api/queries";
 import { useToast } from "./components/ui";
 import { ExtensionsView } from "./features/extensions/ExtensionsView";
 import { ActivityBar } from "./features/layout/ActivityBar";
@@ -13,16 +18,40 @@ import { PreferencesView } from "./features/preferences/PreferencesView";
 import { SessionsView } from "./features/sessions/SessionsView";
 import { SystemView } from "./features/system/SystemView";
 import { useI18n } from "./i18n/I18nProvider";
+import { getVendorMeta } from "./theme/vendors";
+
+function formatIndexedCounts(indexed: Record<string, number>): string {
+  return Object.entries(indexed)
+    .map(([v, count]) => `${getVendorMeta(v).shortName} ${count}`)
+    .join(" · ");
+}
 
 export function App() {
   const { t, fmt } = useI18n();
   const toast = useToast();
+  const qc = useQueryClient();
 
   const [tab, setTab] = useState<TabId>("sessions");
   const [visitedTabs, setVisitedTabs] = useState<Set<TabId>>(() => new Set(["sessions"]));
-  const [overview, setOverview] = useState<OverviewStats | null>(null);
-  const [reindexing, setReindexing] = useState<boolean>(false);
-  const [refreshTrigger, setRefreshTrigger] = useState<number>(0);
+  const [activeReindexJobId, setActiveReindexJobId] = useState<string | null>(null);
+
+  useVendorsQuery();
+  const { data: overview = null } = useOverviewQuery();
+
+  useRealtimeQueryBridge({
+    onJobFinished: ({ id, status, result, error }) => {
+      if (id !== activeReindexJobId) return;
+      setActiveReindexJobId(null);
+      if (status === "succeeded") {
+        const indexed = (result as { indexed?: Record<string, number> } | undefined)?.indexed || {};
+        toast.success(fmt(t.app.actions.reindexDone, { summary: formatIndexedCounts(indexed) }));
+        void qc.invalidateQueries({ queryKey: queryKeys.overview });
+        void qc.invalidateQueries({ queryKey: queryKeys.sessionsRoot });
+      } else {
+        toast.error(fmt(t.app.actions.reindexFailed, { error: error || "Job failed" }));
+      }
+    },
+  });
 
   const handleSelectTab = useCallback((next: TabId) => {
     setTab(next);
@@ -34,46 +63,21 @@ export function App() {
     });
   }, []);
 
-  const loadOverview = useCallback(() => {
-    hubApi
-      .getOverview()
-      .then(setOverview)
-      .catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    loadOverview();
-  }, [loadOverview]);
-
-  const overviewDebounceRef = useRef<number | null>(null);
-  useRealtimeEvents((ev) => {
-    if (ev.type === "connected") return;
-    if (overviewDebounceRef.current !== null) {
-      window.clearTimeout(overviewDebounceRef.current);
-    }
-    overviewDebounceRef.current = window.setTimeout(() => {
-      overviewDebounceRef.current = null;
-      loadOverview();
-    }, 350);
-  });
-
   const handleReindex = async () => {
-    setReindexing(true);
+    if (activeReindexJobId) return;
     try {
-      const res = await hubApi.reindex();
-      toast.success(
-        fmt(t.app.actions.reindexDone, {
-          codex: res.indexed.codex ?? 0,
-          claude: res.indexed.claude ?? 0,
-          antigravity: res.indexed.antigravity ?? 0,
-        }),
-      );
-      loadOverview();
-      setRefreshTrigger((n) => n + 1);
+      const job = await hubApi.startReindexJob();
+      if (job.status === "succeeded") {
+        const indexed = (job.result as { indexed?: Record<string, number> } | undefined)?.indexed || {};
+        toast.success(fmt(t.app.actions.reindexDone, { summary: formatIndexedCounts(indexed) }));
+        void qc.invalidateQueries({ queryKey: queryKeys.overview });
+        void qc.invalidateQueries({ queryKey: queryKeys.sessionsRoot });
+        return;
+      }
+      setActiveReindexJobId(job.id);
     } catch (e: unknown) {
+      setActiveReindexJobId(null);
       toast.error(fmt(t.app.actions.reindexFailed, { error: (e as Error).message }));
-    } finally {
-      setReindexing(false);
     }
   };
 
@@ -83,7 +87,7 @@ export function App() {
         <ActivityBar
           activeTab={tab}
           onSelectTab={handleSelectTab}
-          reindexing={reindexing}
+          reindexing={Boolean(activeReindexJobId)}
           onReindex={handleReindex}
         />
 
@@ -92,11 +96,6 @@ export function App() {
             <SessionsView
               projects={overview?.projects || []}
               recycleBinCount={overview?.recycle_bin_count || 0}
-              refreshTrigger={refreshTrigger}
-              onMigrated={() => {
-                loadOverview();
-                setRefreshTrigger((n) => n + 1);
-              }}
             />
           </section>
         )}

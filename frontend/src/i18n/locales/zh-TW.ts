@@ -15,7 +15,7 @@ export const zhTW: TranslationSchema = {
     actions: {
       reindex: "重新掃描本機對話",
       reindexing: "正在建立索引...",
-      reindexDone: "掃描完成：Codex {codex} · Claude {claude} · Antigravity {antigravity}",
+      reindexDone: "掃描完成：{summary}",
       reindexFailed: "掃描失敗：{error}",
       appearance: "介面外觀與密度",
       language: "介面語言",

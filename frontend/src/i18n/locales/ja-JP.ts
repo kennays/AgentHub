@@ -15,7 +15,7 @@ export const jaJP: TranslationSchema = {
     actions: {
       reindex: "ローカルセッションを再スキャン",
       reindexing: "インデックス作成中...",
-      reindexDone: "スキャン完了：Codex {codex} · Claude {claude} · Antigravity {antigravity}",
+      reindexDone: "スキャン完了：{summary}",
       reindexFailed: "スキャン失敗：{error}",
       appearance: "外観テーマと情報密度",
       language: "表示言語",

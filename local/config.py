@@ -65,7 +65,7 @@ def maybe_reexec_configured_python() -> None:
 
 def check_python_dependencies(*, require_webview: bool = False) -> None:
     """Verify required packages exist in the active `sys.executable` environment."""
-    required = ["fastapi", "uvicorn", "pydantic", "tomli_w"]
+    required = ["fastapi", "uvicorn", "pydantic", "tomlkit"]
     if require_webview:
         required.append("webview")
     missing = [pkg for pkg in required if importlib.util.find_spec(pkg) is None]

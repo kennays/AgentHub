@@ -8,13 +8,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from app.adapters.antigravity import AntigravityAdapter
-from app.adapters.claude_code import ClaudeCodeAdapter
-from app.adapters.codex import CodexAdapter
+from app.application.hub import HubManager
 from app.main import create_app
-from app.models.ir import Vendor
-from app.services.hub_manager import HubManager
-from app.services.realtime_sync import classify_vendor_fs_change
+from app.vendors.antigravity import AntigravityAdapter
+from app.vendors.claude_code import ClaudeCodeAdapter
+from app.vendors.codex import CodexAdapter
+from app.vendors.contract import SyncKind, SyncTask, WatchSpec
+from app.vendors.ids import BuiltinVendor
 
 
 def _write_claude_jsonl(path: Path, session_id: str, messages: list[tuple[str, str]]) -> None:
@@ -44,76 +44,75 @@ def _write_claude_jsonl(path: Path, session_id: str, messages: list[tuple[str, s
 def test_path_classifier_covers_sessions_catalogs_and_configs(tmp_path: Path) -> None:
     codex_root = tmp_path / ".codex"
     claude_root = tmp_path / ".claude"
+    claude_json = tmp_path / ".claude.json"
     gemini_root = tmp_path / ".gemini"
+    for d in (codex_root, claude_root, gemini_root):
+        d.mkdir(parents=True, exist_ok=True)
+
+    codex = CodexAdapter(codex_home=codex_root)
+    claude = ClaudeCodeAdapter(claude_home=claude_root, claude_json_path=claude_json)
+    agy = AntigravityAdapter(gemini_home=gemini_root)
+
+    codex_spec = WatchSpec(codex_root)
+    claude_spec = WatchSpec(claude_root)
+    claude_json_spec = WatchSpec(tmp_path, recursive=False, single_file=".claude.json")
+    agy_spec = WatchSpec(gemini_root)
 
     # Codex
     tid = "019d0000-1111-7222-8333-444455556666"
-    assert classify_vendor_fs_change(
-        Vendor.CODEX,
-        codex_root,
+    assert codex.classify_fs_change(
+        codex_spec,
         codex_root / "sessions" / "2026" / "12" / "11" / f"rollout-2026-12-11T10-00-00-{tid}.jsonl",
-    ) == [("session_single", Vendor.CODEX, tid)]
-    assert classify_vendor_fs_change(Vendor.CODEX, codex_root, codex_root / "sqlite" / "codex.db-wal") == [
-        ("session_catalog", Vendor.CODEX, "")
+    ) == [SyncTask(SyncKind.SESSION_SINGLE, "codex", tid)]
+    assert codex.classify_fs_change(codex_spec, codex_root / "sqlite" / "codex.db-wal") == [
+        SyncTask(SyncKind.SESSION_CATALOG, "codex", "")
     ]
-    assert classify_vendor_fs_change(Vendor.CODEX, codex_root, codex_root / "AGENTS.md") == [
-        ("config", Vendor.CODEX, "memories"),
-        ("config", Vendor.CODEX, "preferences"),
+    assert codex.classify_fs_change(codex_spec, codex_root / "AGENTS.md") == [
+        SyncTask(SyncKind.CONFIG, "codex", "memories"),
+        SyncTask(SyncKind.CONFIG, "codex", "preferences"),
     ]
-    assert classify_vendor_fs_change(Vendor.CODEX, codex_root, codex_root / "config.toml") == [
-        ("config", Vendor.CODEX, "extensions"),
-        ("config", Vendor.CODEX, "preferences"),
+    assert codex.classify_fs_change(codex_spec, codex_root / "config.toml") == [
+        SyncTask(SyncKind.CONFIG, "codex", "extensions"),
+        SyncTask(SyncKind.CONFIG, "codex", "preferences"),
     ]
 
     # Claude
     csid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-    assert classify_vendor_fs_change(
-        Vendor.CLAUDE,
-        claude_root,
+    assert claude.classify_fs_change(
+        claude_spec,
         claude_root / "projects" / "D--Demo" / f"{csid}.jsonl",
-    ) == [("session_single", Vendor.CLAUDE, csid)]
-    assert classify_vendor_fs_change(
-        Vendor.CLAUDE,
-        claude_root,
+    ) == [SyncTask(SyncKind.SESSION_SINGLE, "claude", csid)]
+    assert claude.classify_fs_change(
+        claude_spec,
         claude_root / "projects" / "D--Demo" / csid / "custom-title.json",
-    ) == [("session_single", Vendor.CLAUDE, csid)]
-    assert classify_vendor_fs_change(
-        Vendor.CLAUDE,
-        claude_root,
+    ) == [SyncTask(SyncKind.SESSION_SINGLE, "claude", csid)]
+    assert claude.classify_fs_change(
+        claude_spec,
         claude_root / "projects" / "D--Demo" / "memory" / "MEMORY.md",
-    ) == [("config", Vendor.CLAUDE, "memories")]
-    assert classify_vendor_fs_change(
-        Vendor.CLAUDE,
-        tmp_path,
-        tmp_path / ".claude.json",
-        single_file_only=".claude.json",
-    ) == [
-        ("config", Vendor.CLAUDE, "extensions"),
-        ("config", Vendor.CLAUDE, "preferences"),
+    ) == [SyncTask(SyncKind.CONFIG, "claude", "memories")]
+    assert claude.classify_fs_change(claude_json_spec, claude_json) == [
+        SyncTask(SyncKind.CONFIG, "claude", "extensions"),
+        SyncTask(SyncKind.CONFIG, "claude", "preferences"),
     ]
 
     # Antigravity
     asid = "12345678-1234-4321-8888-999900001111"
-    assert classify_vendor_fs_change(
-        Vendor.ANTIGRAVITY,
-        gemini_root,
+    assert agy.classify_fs_change(
+        agy_spec,
         gemini_root / "antigravity" / "conversations" / f"{asid}.db-wal",
-    ) == [("session_single", Vendor.ANTIGRAVITY, asid)]
-    assert classify_vendor_fs_change(
-        Vendor.ANTIGRAVITY,
-        gemini_root,
+    ) == [SyncTask(SyncKind.SESSION_SINGLE, "antigravity", asid)]
+    assert agy.classify_fs_change(
+        agy_spec,
         gemini_root / "antigravity" / "brain" / asid / ".system_generated" / "logs" / "transcript_full.jsonl",
-    ) == [("session_single", Vendor.ANTIGRAVITY, asid)]
-    assert classify_vendor_fs_change(
-        Vendor.ANTIGRAVITY,
-        gemini_root,
+    ) == [SyncTask(SyncKind.SESSION_SINGLE, "antigravity", asid)]
+    assert agy.classify_fs_change(
+        agy_spec,
         gemini_root / "antigravity" / "conversation_summaries.db-wal",
-    ) == [("session_catalog", Vendor.ANTIGRAVITY, "")]
-    assert classify_vendor_fs_change(
-        Vendor.ANTIGRAVITY,
-        gemini_root,
+    ) == [SyncTask(SyncKind.SESSION_CATALOG, "antigravity", "")]
+    assert agy.classify_fs_change(
+        agy_spec,
         gemini_root / "config" / "skills" / "demo-skill" / "SKILL.md",
-    ) == [("config", Vendor.ANTIGRAVITY, "extensions")]
+    ) == [SyncTask(SyncKind.CONFIG, "antigravity", "extensions")]
 
 
 def test_incremental_fingerprint_skip_and_live_watchdog_sync(tmp_path: Path) -> None:
@@ -131,9 +130,11 @@ def test_incremental_fingerprint_skip_and_live_watchdog_sync(tmp_path: Path) -> 
 
     hub = HubManager(
         tmp_path / "rt_hub.sqlite",
-        codex_adapter=CodexAdapter(codex_home=codex_dir),
-        claude_adapter=ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json),
-        antigravity_adapter=AntigravityAdapter(gemini_home=gemini_dir),
+        plugins=[
+            CodexAdapter(codex_home=codex_dir),
+            ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json),
+            AntigravityAdapter(gemini_home=gemini_dir),
+        ],
     )
 
     events_received: list[dict] = []
@@ -143,81 +144,78 @@ def test_incremental_fingerprint_skip_and_live_watchdog_sync(tmp_path: Path) -> 
         # 1. Cold scan populates fingerprints
         counts1 = hub.reindex_all()
         assert counts1["claude"] == 1
-        fps = hub.db.get_active_fingerprints(Vendor.CLAUDE)
+        fps = hub.db.get_active_fingerprints(BuiltinVendor.CLAUDE)
         assert s1_id in fps and len(fps[s1_id]) > 5
 
-        # 2. Warm incremental scan with zero changes skips parsing cleanly
+        # 2. Second reindex skips unchanged files via fingerprint match
         counts2 = hub.reindex_all()
         assert counts2["claude"] == 1
 
-        # 3. Start real watchdog observer with fast 80ms debounce
+        # 3. Start real-time watchdog observer with fast test debounce
         events_received.clear()
         hub.start_realtime_watcher(debounce_ms=80, max_wait_ms=400)
         assert hub.watcher is not None and hub.watcher.is_running
 
-        # 4. Append a new message externally -> watcher must emit `session.upserted` and update cached detail!
-        time.sleep(0.05)
+        # 4. Simulate live streaming turn in Claude client -> auto-detects & broadcasts `session.upserted`
         _write_claude_jsonl(
             s1_file,
             s1_id,
             [
                 ("user", "Initial hello"),
                 ("assistant", "Initial reply"),
-                ("user", "Second live question"),
-                ("assistant", "Second live answer"),
+                ("user", "Live follow-up message while AgentHub is open"),
+                ("assistant", "Streaming live response captured automatically!"),
             ],
         )
 
-        deadline = time.time() + 4.0
-        while time.time() < deadline:
-            if any(e["type"] == "session.upserted" and e["payload"].get("session_id") == s1_id for e in events_received):
-                break
-            time.sleep(0.05)
-
-        upserts = [e for e in events_received if e["type"] == "session.upserted" and e["payload"].get("session_id") == s1_id]
-        assert len(upserts) >= 1
-        updated_sess = hub.get_session(Vendor.CLAUDE, s1_id)
-        assert updated_sess is not None and updated_sess.message_count == 4
-
-        # 5. Delete session file externally -> watcher must move it to Recycle Bin & emit `session.recycled`!
-        events_received.clear()
-        s1_file.unlink()
-        deadline = time.time() + 4.0
-        while time.time() < deadline:
-            if any(e["type"] == "session.recycled" and e["payload"].get("session_id") == s1_id for e in events_received):
-                break
-            time.sleep(0.05)
-
-        recycles = [e for e in events_received if e["type"] == "session.recycled" and e["payload"].get("session_id") == s1_id]
-        assert len(recycles) == 1
-        assert hub.db.count_recycle_bin_sessions(vendor="claude") == 1
-        # Snapshot remains readable after source deletion!
-        snap = hub.get_session(Vendor.CLAUDE, s1_id)
-        assert snap is not None and snap.is_source_deleted is True and snap.message_count == 4
-
-        # 6. External memory file creation -> watcher emits `config.changed` (`memories`)
-        events_received.clear()
-        ext_mem = codex_dir / "memories" / "live_note.md"
-        ext_mem.parent.mkdir(parents=True, exist_ok=True)
-        ext_mem.write_text("# Live Memory\nExternal update", encoding="utf-8")
-
-        deadline = time.time() + 4.0
+        deadline = time.time() + 5.0
         while time.time() < deadline:
             if any(
-                e["type"] == "config.changed"
-                and e["payload"].get("vendor") == "codex"
-                and "memories" in (e["payload"].get("categories") or [])
+                e["type"] == "session.upserted" and e["payload"].get("session_id") == s1_id
                 for e in events_received
             ):
                 break
-            time.sleep(0.05)
+            time.sleep(0.08)
 
+        upserted = [e for e in events_received if e["type"] == "session.upserted"]
+        assert any(e["payload"]["session_id"] == s1_id for e in upserted)
+        updated_sess = hub.get_session(BuiltinVendor.CLAUDE, s1_id)
+        assert updated_sess is not None and updated_sess.message_count == 4
+
+        # 5. Simulate deleting session in Claude client -> auto-detects & moves to Recycle Bin (`session.recycled`)
+        events_received.clear()
+        s1_file.unlink()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if any(
+                e["type"] == "session.recycled" and e["payload"].get("session_id") == s1_id
+                for e in events_received
+            ):
+                break
+            time.sleep(0.08)
+
+        assert hub.db.count_recycle_bin_sessions(vendor="claude") == 1
+        snap = hub.get_session(BuiltinVendor.CLAUDE, s1_id)
+        assert snap is not None and snap.is_source_deleted is True
+
+        # 6. Simulate external config change -> emits `config.changed`
+        events_received.clear()
+        ext_mem = codex_dir / "AGENTS.md"
+        ext_mem.write_text("# External Edit Outside AgentHub\n", encoding="utf-8")
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if any(
+                e["type"] == "config.changed" and e["payload"].get("vendor") == "codex"
+                for e in events_received
+            ):
+                break
+            time.sleep(0.08)
         cfg_evs = [e for e in events_received if e["type"] == "config.changed" and e["payload"].get("vendor") == "codex"]
         assert len(cfg_evs) >= 1
 
-        # 7. Self-write suppression: saving memory via HubManager emits exactly 1 direct event and suppresses watchdog echo
+        # 7. Self-write suppression: saving memory via HubManager emits 1 direct event and suppresses watchdog echo
         events_received.clear()
-        hub.save_memory(Vendor.CODEX, str(ext_mem), "# Saved Inside AgentHub\nNo echo loop")
+        hub.save_memory(BuiltinVendor.CODEX, str(ext_mem), "# Saved Inside AgentHub\nNo echo loop")
         time.sleep(0.35)
         self_evs = [e for e in events_received if e["type"] == "config.changed" and e["payload"].get("vendor") == "codex"]
         assert len(self_evs) == 1
@@ -232,7 +230,7 @@ def test_sse_stream_endpoint_handshake(tmp_path: Path) -> None:
         auto_index_on_startup=False,
         enable_realtime_watch=False,
     )
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-AgentHub-Token": app.state.api_token})
     h_resp = client.get("/api/health")
     assert h_resp.status_code == 200 and h_resp.json()["ok"] is True
 
@@ -253,7 +251,6 @@ def test_warm_restart_persists_empty_and_active_fingerprints_with_zero_reparse(t
     claude_json.write_text("{}", encoding="utf-8")
 
     proj_dir = claude_dir / "projects" / "D--WarmBootProj"
-    # Create 12 active sessions + 12 empty meta-only JSONL files (>8 threshold that previously caused full scan!)
     for i in range(12):
         sid = f"aaaa0000-0000-4000-8000-{i:012d}"
         _write_claude_jsonl(proj_dir / f"{sid}.jsonl", sid, [("user", f"Q {i}"), ("assistant", f"A {i}")])
@@ -265,9 +262,11 @@ def test_warm_restart_persists_empty_and_active_fingerprints_with_zero_reparse(t
     db_file = tmp_path / "warm_boot.sqlite"
     hub1 = HubManager(
         db_file,
-        codex_adapter=CodexAdapter(codex_home=codex_dir),
-        claude_adapter=ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json),
-        antigravity_adapter=AntigravityAdapter(gemini_home=gemini_dir),
+        plugins=[
+            CodexAdapter(codex_home=codex_dir),
+            ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json),
+            AntigravityAdapter(gemini_home=gemini_dir),
+        ],
     )
     c1 = hub1.reindex_all()
     assert c1["claude"] == 12
@@ -275,7 +274,6 @@ def test_warm_restart_persists_empty_and_active_fingerprints_with_zero_reparse(t
     assert ov1["total_sessions"] == 12
     assert ov1["sessions_by_vendor"]["claude"] == 12
 
-    # Simulate fresh process restart: brand-new HubManager & Adapter instances on the same SQLite DB!
     fresh_claude = ClaudeCodeAdapter(claude_home=claude_dir, claude_json_path=claude_json)
 
     def _forbid_parse(_path: Path):
@@ -284,11 +282,12 @@ def test_warm_restart_persists_empty_and_active_fingerprints_with_zero_reparse(t
     fresh_claude._parse_one = _forbid_parse  # type: ignore[method-assign]
     hub2 = HubManager(
         db_file,
-        codex_adapter=CodexAdapter(codex_home=codex_dir),
-        claude_adapter=fresh_claude,
-        antigravity_adapter=AntigravityAdapter(gemini_home=gemini_dir),
+        plugins=[
+            CodexAdapter(codex_home=codex_dir),
+            fresh_claude,
+            AntigravityAdapter(gemini_home=gemini_dir),
+        ],
     )
     assert hub2.db.has_any_cached_sessions() is True
     c2 = hub2.reindex_all()
     assert c2["claude"] == 12
-

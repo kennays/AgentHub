@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
   Cloud,
@@ -11,43 +11,54 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { hubApi } from "../../api/client";
-import type { MigrationResult, SchemaDriftNotice, SystemStatus } from "../../api/types";
+import {
+  queryKeys,
+  useMigrationsQuery,
+  useSchemaHealthQuery,
+  useSystemStatusQuery,
+} from "../../api/queries";
 import { Badge, Button, CopyBlock, useToast, VendorBadge } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
 
 export function SystemView() {
   const { t, fmt, formatShortTime } = useI18n();
   const toast = useToast();
+  const qc = useQueryClient();
 
-  const [status, setStatus] = useState<SystemStatus | null>(null);
-  const [drifts, setDrifts] = useState<SchemaDriftNotice[]>([]);
-  const [migrations, setMigrations] = useState<MigrationResult[]>([]);
+  const statusQuery = useSystemStatusQuery();
+  const schemaQuery = useSchemaHealthQuery();
+  const migrationsQuery = useMigrationsQuery();
+
+  const status = statusQuery.data || null;
+  const drifts = schemaQuery.data?.notices || [];
+  const migrations = migrationsQuery.data || [];
+
   const [mappings, setMappings] = useState<
     Array<{ label: string; remote_prefix: string; local_prefix: string }>
   >([]);
   const [reloadingSpecs, setReloadingSpecs] = useState(false);
   const [savingMappings, setSavingMappings] = useState(false);
 
-  const reload = async () => {
-    try {
-      const [st, dh, migs] = await Promise.all([
-        hubApi.getSystemStatus(),
-        hubApi.getSchemaHealth(),
-        hubApi.listMigrations(),
-      ]);
-      setStatus(st);
-      setDrifts(dh.notices || []);
-      setMigrations(migs || []);
-      setMappings(st.path_mappings || []);
-    } catch (e: unknown) {
-      toast.error((e as Error).message);
+  const firstError = statusQuery.error || schemaQuery.error || migrationsQuery.error;
+  useEffect(() => {
+    if (firstError) {
+      toast.error((firstError as Error).message);
     }
-  };
+  }, [firstError, toast]);
 
   useEffect(() => {
-    reload();
-  }, []);
+    if (statusQuery.data?.path_mappings) {
+      setMappings(statusQuery.data.path_mappings);
+    }
+  }, [statusQuery.data?.path_mappings]);
+
+  const reload = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.systemStatus });
+    void qc.invalidateQueries({ queryKey: queryKeys.schemaHealth });
+    void qc.invalidateQueries({ queryKey: queryKeys.migrations });
+  };
 
   const handleReloadSpecs = async () => {
     setReloadingSpecs(true);

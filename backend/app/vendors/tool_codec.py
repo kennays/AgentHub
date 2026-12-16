@@ -7,8 +7,9 @@ Adding a new vendor (e.g. Cursor, Windsurf, Cline) only requires implementing a 
 
 from __future__ import annotations
 
+import importlib
+import threading
 from abc import ABC, abstractmethod
-from pathlib import Path
 from typing import Any
 
 from app.models.tool_ir import CanonicalEditHunk, CanonicalToolInput
@@ -38,6 +39,97 @@ class BaseVendorToolCodec(ABC):
         default_target_name: str,
     ) -> tuple[str, dict[str, Any]]:
         """Emit THIS vendor's native `(tool_name, tool_input_dict)` from `CanonicalToolInput`."""
+
+
+class ToolCodecRegistry:
+    """The single process-wide registry of vendor ToolCodecs and declarative tool aliases.
+
+    Codecs are stateless, so one registry serves every `HubManager`. Registration paths:
+    - `VendorRegistry.register(plugin)` registers `plugin.tool_codec` automatically;
+    - built-in codecs are bootstrapped lazily from `BUILTIN_CODEC_LOADER` so pure helpers
+      such as `translate_tool_call(...)` work even before any plugin instance exists.
+    """
+
+    #: "module:function" returning `dict[vendor_id, BaseVendorToolCodec]`; resolved lazily to avoid import cycles.
+    BUILTIN_CODEC_LOADER = "app.vendors.builtin:builtin_tool_codecs"
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._codecs: dict[str, BaseVendorToolCodec] = {}
+        self._aliases: dict[str, dict[str, str]] = {}
+        self._target_names: dict[str, dict[str, str]] = {}
+        self._owned_tools: dict[str, set[str]] = {}
+        self._bootstrapped = False
+
+    def _ensure_bootstrapped(self) -> None:
+        if self._bootstrapped:
+            return
+        with self._lock:
+            if self._bootstrapped:
+                return
+            self._bootstrapped = True
+            mod_name, _, fn_name = self.BUILTIN_CODEC_LOADER.partition(":")
+            loader = getattr(importlib.import_module(mod_name), fn_name)
+            for vendor_id, codec in loader().items():
+                self._codecs.setdefault(vendor_id, codec)
+
+    def register(
+        self,
+        vendor: str,
+        codec: BaseVendorToolCodec,
+        *,
+        tool_aliases: dict[str, list[str]] | None = None,
+        target_names: dict[str, str] | None = None,
+    ) -> None:
+        key = str(vendor).strip().lower()
+        if not key:
+            raise ValueError("vendor key must not be empty")
+        self._ensure_bootstrapped()
+        with self._lock:
+            self._codecs[key] = codec
+            if tool_aliases:
+                alias_map = self._aliases.setdefault(key, {})
+                owned = self._owned_tools.setdefault(key, set())
+                for canon_kind, names in tool_aliases.items():
+                    for raw_n in names:
+                        alias_map[raw_n] = canon_kind
+                        owned.add(raw_n)
+            if target_names:
+                self._target_names.setdefault(key, {}).update(target_names)
+
+    def unregister(self, vendor: str) -> None:
+        key = str(vendor).strip().lower()
+        with self._lock:
+            self._codecs.pop(key, None)
+            self._aliases.pop(key, None)
+            self._target_names.pop(key, None)
+            self._owned_tools.pop(key, None)
+
+    def get(self, vendor: str) -> BaseVendorToolCodec | None:
+        self._ensure_bootstrapped()
+        return self._codecs.get(str(vendor).strip().lower())
+
+    def vendors(self) -> list[str]:
+        self._ensure_bootstrapped()
+        return list(self._codecs)
+
+    def alias_for(self, vendor: str, raw_name: str) -> str | None:
+        return self._aliases.get(vendor, {}).get(raw_name)
+
+    def alias_any(self, raw_name: str) -> str | None:
+        for alias_map in self._aliases.values():
+            if raw_name in alias_map:
+                return alias_map[raw_name]
+        return None
+
+    def target_name(self, vendor: str, canonical_kind: str) -> str | None:
+        return self._target_names.get(vendor, {}).get(canonical_kind)
+
+    def owners_of(self, raw_name: str) -> list[str]:
+        return [v for v, owned in self._owned_tools.items() if raw_name in owned]
+
+
+TOOL_CODECS = ToolCodecRegistry()
 
 
 def collect_extra_args(inp: dict[str, Any], consumed_keys: set[str]) -> dict[str, Any]:

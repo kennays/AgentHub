@@ -271,11 +271,15 @@ export function SessionTimeline({
   const [renderedCount, setRenderedCount] = useState<number>(() =>
     Math.min(timelineItems.length, INITIAL_RENDER_BATCH),
   );
+  const activeKeyRef = useRef<string>(sessionKey);
 
   // Time-sliced progressive mounting so 2,000+ event conversations paint frame 1 instantly (<20ms)
   useEffect(() => {
-    setRenderedCount(Math.min(timelineItems.length, INITIAL_RENDER_BATCH));
-  }, [sessionKey]);
+    if (activeKeyRef.current !== sessionKey) {
+      activeKeyRef.current = sessionKey;
+      setRenderedCount(Math.min(timelineItems.length, INITIAL_RENDER_BATCH));
+    }
+  }, [sessionKey, timelineItems.length]);
 
   useEffect(() => {
     if (renderedCount >= timelineItems.length) return;

@@ -1,127 +1,66 @@
-"""Decoupled Vendor Capability Protocols & Plugin Registry.
+"""Runtime registry of vendor plugins (one per `HubManager`).
 
-Separates Session Reading, Cross-Vendor Session Writing, Memory Storage,
-Extension (Skill/Plugin/MCP) Storage, and Preference Storage so individual
-capabilities can be upgraded independently when a vendor releases a breaking update.
+Registering a plugin also registers its ToolCodec in the process-wide `TOOL_CODECS`, so there
+is exactly one registration path for everything a vendor contributes.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from collections.abc import Iterable, Iterator
 
-from app.models.ir import (
-    IRMcpServer,
-    IRMemoryItem,
-    IRPlugin,
-    IRSession,
-    IRSessionSummary,
-    IRSkill,
-    IRVendorPreferences,
-    MigrationRequest,
-    MigrationResult,
-    Vendor,
-)
-
-
-@runtime_checkable
-class SessionReaderCapability(Protocol):
-    def list_sessions(self) -> list[IRSessionSummary]: ...
-    def load_all_sessions(self) -> list[IRSession]: ...
-    def load_session(self, session_id: str) -> IRSession | None: ...
-
-
-@runtime_checkable
-class SessionWriterCapability(Protocol):
-    def write_migrated_session(
-        self,
-        source_session: IRSession,
-        request: MigrationRequest,
-        *,
-        target_home_override: Path | None = None,
-    ) -> MigrationResult: ...
-
-
-@runtime_checkable
-class MemoryCapability(Protocol):
-    def list_memories(self) -> list[IRMemoryItem]: ...
-    def save_memory(self, file_path: str, content: str) -> IRMemoryItem: ...
-    def delete_memory(self, file_path: str) -> bool: ...
-
-
-@runtime_checkable
-class ExtensionCapability(Protocol):
-    def list_skills(self) -> list[IRSkill]: ...
-    def save_skill(self, name: str, content: str, *, scope: str = "global", project_path: str = "") -> IRSkill: ...
-    def delete_skill(self, skill_md_path: str) -> bool: ...
-    def list_plugins(self) -> list[IRPlugin]: ...
-    def toggle_plugin(self, plugin_name: str, enabled: bool) -> bool: ...
-    def list_mcp_servers(self) -> list[IRMcpServer]: ...
-    def upsert_mcp_server(self, name: str, config: dict[str, Any]) -> IRMcpServer: ...
-    def delete_mcp_server(self, name: str) -> bool: ...
-
-
-@runtime_checkable
-class PreferenceCapability(Protocol):
-    def get_preferences(self) -> IRVendorPreferences: ...
-    def update_preferences(self, updates: dict[str, Any]) -> IRVendorPreferences: ...
-
-
-class VendorPluginBundle:
-    """Composable vendor bundle allowing any single capability or CLI/Desktop surface to be swapped."""
-
-    def __init__(
-        self,
-        vendor: Vendor,
-        *,
-        reader: SessionReaderCapability,
-        writer: SessionWriterCapability,
-        memories: MemoryCapability,
-        extensions: ExtensionCapability,
-        preferences: PreferenceCapability,
-        cli_surface: Any | None = None,
-        desktop_surface: Any | None = None,
-        tool_codec: Any | None = None,
-    ) -> None:
-        self.vendor = vendor
-        self.reader = reader
-        self.writer = writer
-        self.memories = memories
-        self.extensions = extensions
-        self.preferences = preferences
-        self.cli_surface = cli_surface
-        self.desktop_surface = desktop_surface
-        self.tool_codec = tool_codec
-
-    @classmethod
-    def from_unified_adapter(cls, adapter: Any) -> "VendorPluginBundle":
-        cfg_store = getattr(adapter, "config_store", adapter)
-        return cls(
-            adapter.vendor,
-            reader=adapter,
-            writer=adapter,
-            memories=cfg_store,
-            extensions=cfg_store,
-            preferences=cfg_store,
-            cli_surface=getattr(adapter, "cli_surface", None),
-            desktop_surface=getattr(adapter, "desktop_surface", None),
-            tool_codec=getattr(adapter, "tool_codec", None),
-        )
+from app.core.errors import UnknownVendorError
+from app.vendors.contract import VendorDescriptor, VendorPlugin
+from app.vendors.tool_codec import TOOL_CODECS
 
 
 class VendorRegistry:
-    """Dynamic registry of vendor bundles."""
+    def __init__(self, plugins: Iterable[VendorPlugin] = ()) -> None:
+        self._plugins: dict[str, VendorPlugin] = {}
+        for p in plugins:
+            self.register(p)
 
-    def __init__(self) -> None:
-        self._bundles: dict[Vendor, VendorPluginBundle] = {}
+    def register(self, plugin: VendorPlugin) -> None:
+        if not isinstance(plugin, VendorPlugin):
+            raise TypeError(f"{plugin!r} is not a VendorPlugin")
+        self._plugins[plugin.vendor] = plugin
+        codec = getattr(plugin, "tool_codec", None)
+        if codec is not None:
+            TOOL_CODECS.register(plugin.vendor, codec)
 
-    def register(self, bundle: VendorPluginBundle) -> None:
-        self._bundles[bundle.vendor] = bundle
+    def unregister(self, vendor: str) -> None:
+        self._plugins.pop(str(vendor), None)
 
-    def get(self, vendor: Vendor) -> VendorPluginBundle:
-        if vendor not in self._bundles:
-            raise KeyError(f"Vendor not registered: {vendor}")
-        return self._bundles[vendor]
+    def get(self, vendor: str) -> VendorPlugin:
+        try:
+            return self._plugins[str(vendor)]
+        except KeyError:
+            raise UnknownVendorError(str(vendor)) from None
 
-    def vendors(self) -> list[Vendor]:
-        return list(self._bundles.keys())
+    def has(self, vendor: str) -> bool:
+        return str(vendor) in self._plugins
+
+    def require(self, vendors: Iterable[str]) -> list[str]:
+        """Validate a list of vendor ids (raises `UnknownVendorError` for the first unknown id)."""
+        out = [str(v) for v in vendors]
+        for v in out:
+            self.get(v)
+        return out
+
+    def vendors(self) -> list[str]:
+        return list(self._plugins)
+
+    def plugins(self) -> list[VendorPlugin]:
+        return list(self._plugins.values())
+
+    def descriptors(self) -> list[VendorDescriptor]:
+        return [p.descriptor for p in self._plugins.values()]
+
+    def resolve_targets(self, vendor: str | None) -> list[VendorPlugin]:
+        """`[plugin]` for one vendor, or every plugin when `vendor` is falsy."""
+        return [self.get(vendor)] if vendor else self.plugins()
+
+    def __iter__(self) -> Iterator[VendorPlugin]:
+        return iter(self.plugins())
+
+    def __len__(self) -> int:
+        return len(self._plugins)

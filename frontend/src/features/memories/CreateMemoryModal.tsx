@@ -1,10 +1,11 @@
 import { useEffect, useState } from "react";
 import { FilePlus2 } from "lucide-react";
 import { hubApi } from "../../api/client";
+import { useSystemStatusQuery } from "../../api/queries";
 import type { MemoryItem, Vendor } from "../../api/types";
 import { Button, Modal, useToast } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 
 function inferDirectoryForVendor(
   vendor: Vendor,
@@ -16,7 +17,11 @@ function inferDirectoryForVendor(
   if (anySample) {
     return anySample.file_path.replace(/[\\/][^\\/]+$/, "");
   }
-  const root = detectedPaths[vendor] || "";
+  const root =
+    detectedPaths[`${vendor}_home`] ||
+    (vendor === "antigravity" ? detectedPaths.gemini_home : "") ||
+    detectedPaths[vendor] ||
+    "";
   if (!root) return "";
   if (vendor === "codex") return `${root}\\memories`;
   return root;
@@ -35,29 +40,19 @@ export function CreateMemoryModal({
 }) {
   const { t } = useI18n();
   const toast = useToast();
+  const vendorIds = useVendorIds();
+  const statusQuery = useSystemStatusQuery();
 
-  const [vendor, setVendor] = useState<Vendor>("codex");
+  const [vendor, setVendor] = useState<Vendor>(() => vendorIds[0] || "codex");
   const [dir, setDir] = useState<string>("");
   const [fileName, setFileName] = useState<string>("notes.md");
-  const [detectedPaths, setDetectedPaths] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState<boolean>(false);
 
   useEffect(() => {
     if (!open) return;
-    hubApi
-      .getSystemStatus()
-      .then((st) => {
-        const paths = st.detected_paths || {};
-        setDetectedPaths(paths);
-        setDir((cur) => cur || inferDirectoryForVendor(vendor, items, paths));
-      })
-      .catch(() => {});
-  }, [open]);
-
-  useEffect(() => {
-    if (!open) return;
-    setDir(inferDirectoryForVendor(vendor, items, detectedPaths));
-  }, [vendor, open, items, detectedPaths]);
+    const paths = statusQuery.data?.detected_paths || {};
+    setDir(inferDirectoryForVendor(vendor, items, paths));
+  }, [vendor, open, items, statusQuery.data]);
 
   const handleSubmit = async () => {
     const cleanDir = dir.trim().replace(/[\\/]+$/, "");
@@ -111,7 +106,7 @@ export function CreateMemoryModal({
           value={vendor}
           onChange={(e) => setVendor(e.target.value as Vendor)}
         >
-          {KNOWN_VENDORS.map((v) => (
+          {vendorIds.map((v) => (
             <option key={v} value={v}>
               {getVendorMeta(v).name}
             </option>

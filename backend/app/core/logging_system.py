@@ -31,10 +31,11 @@ import traceback
 import uuid
 import zipfile
 from collections import Counter, deque
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_LOG_DIR = PROJECT_ROOT / "logs"
@@ -197,7 +198,7 @@ def _record_to_structured_dict(record: logging.LogRecord) -> dict[str, Any]:
     if record.exc_info:
         exc_text = redact_string("".join(traceback.format_exception(*record.exc_info)).strip())
     elif getattr(record, "stack_trace", ""):
-        exc_text = redact_string(str(getattr(record, "stack_trace")))
+        exc_text = redact_string(str(record.stack_trace))
 
     entry: dict[str, Any] = {
         "timestamp": ts_iso,
@@ -514,7 +515,7 @@ class AgentHubLogManager:
             return []
         tail: deque[str] = deque(maxlen=max_lines)
         try:
-            with open(jsonl_path, "r", encoding="utf-8", errors="replace") as fp:
+            with open(jsonl_path, encoding="utf-8", errors="replace") as fp:
                 for ln in fp:
                     s = ln.strip()
                     if s:

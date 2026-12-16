@@ -6,9 +6,6 @@ import json
 import sqlite3
 from pathlib import Path
 
-from app.adapters.antigravity import AntigravityAdapter
-from app.adapters.claude_code import ClaudeCodeAdapter
-from app.adapters.codex import CodexAdapter
 from app.models.ir import (
     EventKind,
     IREvent,
@@ -16,9 +13,12 @@ from app.models.ir import (
     MigrationRequest,
     Role,
     TargetSurface,
-    Vendor,
 )
-from app.services.tool_translator import translate_tool_call
+from app.vendors.antigravity import AntigravityAdapter
+from app.vendors.claude_code import ClaudeCodeAdapter
+from app.vendors.codex import CodexAdapter
+from app.vendors.ids import BuiltinVendor
+from app.vendors.tool_translator import translate_tool_call
 
 
 def test_source_reading_precision_on_live_data() -> None:
@@ -62,13 +62,13 @@ def test_all_14_canonical_tools_and_codex_patch_translation() -> None:
             }
         ]
     }
-    c_name, c_inp = translate_tool_call("apply_patch", codex_fc_update, Vendor.CLAUDE)
+    c_name, c_inp = translate_tool_call("apply_patch", codex_fc_update, BuiltinVendor.CLAUDE)
     assert c_name == "Edit"
     assert c_inp["file_path"] == "D:\\Proj\\config.yml"
     assert "enabled: true" in c_inp["old_string"] and "enabled: false" not in c_inp["old_string"]
     assert "enabled: false" in c_inp["new_string"] and "enabled: true" not in c_inp["new_string"]
 
-    a_name, a_inp = translate_tool_call("apply_patch", codex_fc_update, Vendor.ANTIGRAVITY)
+    a_name, a_inp = translate_tool_call("apply_patch", codex_fc_update, BuiltinVendor.ANTIGRAVITY)
     assert a_name == "edit_file"
     assert a_inp["Path"] == "D:\\Proj\\config.yml"
     assert "enabled: true" in a_inp["Target"]
@@ -77,12 +77,12 @@ def test_all_14_canonical_tools_and_codex_patch_translation() -> None:
     codex_fc_add = {
         "changes": [{"path": "D:\\Proj\\new.md", "kind": {"type": "add"}, "diff": "# Title\nHello\n"}]
     }
-    ca_name, ca_inp = translate_tool_call("apply_patch", codex_fc_add, Vendor.CLAUDE)
+    ca_name, ca_inp = translate_tool_call("apply_patch", codex_fc_add, BuiltinVendor.CLAUDE)
     assert ca_name == "Write" and ca_inp == {"file_path": "D:\\Proj\\new.md", "content": "# Title\nHello\n"}
 
     # 2. Codex V4A patch string -> Claude Edit
     v4a = {"patch": "*** Begin Patch\n*** Update File: src/app.py\n@@\n-x = 1\n+x = 2\n*** End Patch"}
-    v_name, v_inp = translate_tool_call("apply_patch", v4a, Vendor.CLAUDE)
+    v_name, v_inp = translate_tool_call("apply_patch", v4a, BuiltinVendor.CLAUDE)
     assert v_name == "Edit"
     assert v_inp == {"file_path": "src/app.py", "old_string": "x = 1", "new_string": "x = 2"}
 
@@ -90,32 +90,32 @@ def test_all_14_canonical_tools_and_codex_patch_translation() -> None:
     g_name, g_inp = translate_tool_call(
         "grep_search",
         {"Query": "def main", "SearchPath": "src", "Includes": ["*.py"], "CaseInsensitive": True},
-        Vendor.CLAUDE,
+        BuiltinVendor.CLAUDE,
     )
     assert g_name == "Grep"
     assert g_inp == {"pattern": "def main", "path": "src", "glob": "*.py", "-i": True}
 
-    gl_name, gl_inp = translate_tool_call("Glob", {"pattern": "*.ts", "path": "frontend/src"}, Vendor.ANTIGRAVITY)
+    gl_name, gl_inp = translate_tool_call("Glob", {"pattern": "*.ts", "path": "frontend/src"}, BuiltinVendor.ANTIGRAVITY)
     assert gl_name == "find_by_name"
     assert gl_inp == {"SearchDirectory": "frontend/src", "Pattern": "*.ts"}
 
     ag_name, ag_inp = translate_tool_call(
         "invoke_subagent",
         {"TypeName": "research", "Role": "Code Reviewer", "Prompt": "Audit core.py"},
-        Vendor.CODEX,
+        BuiltinVendor.CODEX,
     )
     assert ag_name == "spawn_agent"
     assert ag_inp == {"message": "Audit core.py", "agent_type": "research"}
 
     sm_name, sm_inp = translate_tool_call(
-        "send_message", {"Recipient": "conv-123", "Message": "Proceed"}, Vendor.CLAUDE
+        "send_message", {"Recipient": "conv-123", "Message": "Proceed"}, BuiltinVendor.CLAUDE
     )
     assert sm_name == "SendMessage" and sm_inp == {"to": "conv-123", "message": "Proceed"}
 
     pl_name, pl_inp = translate_tool_call(
         "TodoWrite",
         {"todos": [{"content": "Fix parser", "status": "completed"}, {"content": "Run tests", "status": "in_progress"}]},
-        Vendor.ANTIGRAVITY,
+        BuiltinVendor.ANTIGRAVITY,
     )
     assert pl_name == "update_steps"
     assert pl_inp["steps"] == [
@@ -126,16 +126,16 @@ def test_all_14_canonical_tools_and_codex_patch_translation() -> None:
     aq_name, aq_inp = translate_tool_call(
         "ask_question",
         {"questions": [{"question": "Target OS?", "is_multi_select": True, "options": ["Windows", "macOS"]}]},
-        Vendor.CLAUDE,
+        BuiltinVendor.CLAUDE,
     )
     assert aq_name == "AskUserQuestion"
     assert aq_inp["questions"][0]["multiSelect"] is True
     assert [o["label"] for o in aq_inp["questions"][0]["options"]] == ["Windows", "macOS"]
 
-    rm_name, rm_inp = translate_tool_call("view_image", {"path": "D:/a.png"}, Vendor.ANTIGRAVITY)
+    rm_name, rm_inp = translate_tool_call("view_image", {"path": "D:/a.png"}, BuiltinVendor.ANTIGRAVITY)
     assert rm_name == "read_file" and rm_inp == {"Path": "D:/a.png"}
 
-    sk_name, sk_inp = translate_tool_call("Skill", {"skill": "gmail", "args": "inbox"}, Vendor.CODEX)
+    sk_name, sk_inp = translate_tool_call("Skill", {"skill": "gmail", "args": "inbox"}, BuiltinVendor.CODEX)
     assert sk_name == "skill" and sk_inp == {"skill": "gmail", "args": "inbox"}
 
 
@@ -171,7 +171,7 @@ def test_codex_multiturn_segmentation_semantic_projection_and_empty_compaction(t
 
     src = IRSession(
         id="claude-multiturn-src",
-        vendor=Vendor.CLAUDE,
+        vendor=BuiltinVendor.CLAUDE,
         title="Multi-Turn & Semantic Projection Check",
         project_path=str(tmp_path),
         created_at="2026-12-10T06:00:00Z",
@@ -260,9 +260,9 @@ def test_codex_multiturn_segmentation_semantic_projection_and_empty_compaction(t
     res = codex_adapter.write_migrated_session(
         src,
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id=src.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
         ),
         target_home_override=codex_home,
     )
@@ -362,9 +362,9 @@ def test_externalized_large_tool_output_relocated_without_context_bloat(tmp_path
     res_codex = CodexAdapter(codex_home=codex_dst).write_migrated_session(
         parsed,
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id=parsed.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
             target_cwd=str(tmp_path),
         ),
         target_home_override=codex_dst,
@@ -384,9 +384,9 @@ def test_externalized_large_tool_output_relocated_without_context_bloat(tmp_path
     res_agy_cli = AntigravityAdapter(gemini_home=agy_gem).write_migrated_session(
         parsed,
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id=parsed.id,
-            target_vendor=Vendor.ANTIGRAVITY,
+            target_vendor=BuiltinVendor.ANTIGRAVITY,
             target_surface=TargetSurface.CLI,
             target_cwd=str(tmp_path),
         ),
@@ -416,9 +416,9 @@ def test_externalized_large_tool_output_relocated_without_context_bloat(tmp_path
     res_claude = ClaudeCodeAdapter(claude_home=claude_dst).write_migrated_session(
         re_codex,
         MigrationRequest(
-            source_vendor=Vendor.CODEX,
+            source_vendor=BuiltinVendor.CODEX,
             source_session_id=re_codex.id,
-            target_vendor=Vendor.CLAUDE,
+            target_vendor=BuiltinVendor.CLAUDE,
             target_cwd=str(tmp_path),
         ),
         target_home_override=claude_dst,
@@ -467,7 +467,7 @@ def test_codex_desktop_user_image_uses_native_local_image_schema(tmp_path: Path)
     tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     src = IRSession(
         id="agy-with-image",
-        vendor=Vendor.ANTIGRAVITY,
+        vendor=BuiltinVendor.ANTIGRAVITY,
         title="Image Deserialization Regression Check",
         project_path=str(tmp_path),
         created_at="2026-12-10T08:00:00Z",
@@ -493,9 +493,9 @@ def test_codex_desktop_user_image_uses_native_local_image_schema(tmp_path: Path)
     res = adapter.write_migrated_session(
         src,
         MigrationRequest(
-            source_vendor=Vendor.ANTIGRAVITY,
+            source_vendor=BuiltinVendor.ANTIGRAVITY,
             source_session_id=src.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
         ),
         target_home_override=codex_home,
     )
@@ -540,10 +540,12 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
        positions: User message, Tool result screenshot, and Assistant reply image (plus Antigravity CLI-only isolation).
     """
     import base64
+
     from fastapi.testclient import TestClient
+
     from app.main import create_app
     from app.models.ir import MediaBlock
-    from app.services.media_store import resolve_media_bytes
+    from app.models.media import resolve_media_bytes
 
     # 3 distinct valid 1x1 PNG images (different RGB payloads -> 3 distinct SHA-256 hashes)
     png_user = base64.b64decode(
@@ -562,14 +564,14 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
 
     db_file = tmp_path / "cas_hub" / "agenthub.sqlite"
     app = create_app(db_file, auto_index_on_startup=False)
-    client = TestClient(app)
+    client = TestClient(app, headers={"X-AgentHub-Token": app.state.api_token})
     hub = app.state.hub
 
-    def make_rich_media_session(vendor: Vendor, sid: str) -> IRSession:
+    def make_rich_media_session(vendor: str, sid: str) -> IRSession:
         return IRSession(
             id=sid,
             vendor=vendor,
-            title=f"All-Position Media {vendor.value}",
+            title=f"All-Position Media {vendor}",
             project_path=str(tmp_path),
             created_at="2026-12-10T09:00:00Z",
             updated_at="2026-12-10T09:05:00Z",
@@ -619,7 +621,7 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
         )
 
     # 1. Verify CAS deduplication, zero base64 in SQLite, cloud sync metadata, and /api/media/{asset_id}
-    seed_claude = make_rich_media_session(Vendor.CLAUDE, "seed-claude-cas")
+    seed_claude = make_rich_media_session(BuiltinVendor.CLAUDE, "seed-claude-cas")
     hub.db.upsert_session(seed_claude)
 
     stats = hub.db.media_store.get_stats()
@@ -636,7 +638,7 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
     raw_conn.close()
     assert "data:image/" not in stored_full_json, "Base64 strings must NEVER be stored inside SQLite full_json!"
 
-    cached = hub.db.get_cached_session(Vendor.CLAUDE, "seed-claude-cas")
+    cached = hub.db.get_cached_session(BuiltinVendor.CLAUDE, "seed-claude-cas")
     assert cached is not None
     u_asset_id = cached.events[0].media[0].asset_id
     assert u_asset_id and u_asset_id == cached.events[0].media[1].asset_id
@@ -646,12 +648,12 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
 
     # 2. Test ALL 6 cross-vendor directions across ALL 3 positions (User, Tool Result, Assistant)
     pairs = [
-        (Vendor.CLAUDE, Vendor.CODEX),
-        (Vendor.CLAUDE, Vendor.ANTIGRAVITY),
-        (Vendor.CODEX, Vendor.CLAUDE),
-        (Vendor.CODEX, Vendor.ANTIGRAVITY),
-        (Vendor.ANTIGRAVITY, Vendor.CLAUDE),
-        (Vendor.ANTIGRAVITY, Vendor.CODEX),
+        (BuiltinVendor.CLAUDE, BuiltinVendor.CODEX),
+        (BuiltinVendor.CLAUDE, BuiltinVendor.ANTIGRAVITY),
+        (BuiltinVendor.CODEX, BuiltinVendor.CLAUDE),
+        (BuiltinVendor.CODEX, BuiltinVendor.ANTIGRAVITY),
+        (BuiltinVendor.ANTIGRAVITY, BuiltinVendor.CLAUDE),
+        (BuiltinVendor.ANTIGRAVITY, BuiltinVendor.CODEX),
     ]
     for src_v, dst_v in pairs:
         src_sess = make_rich_media_session(src_v, f"src-{src_v.value}-to-{dst_v.value}")
@@ -660,11 +662,11 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
         assert clean_cas_sess is not None
 
         box = tmp_path / f"img6_{src_v.value}_to_{dst_v.value}"
-        if dst_v == Vendor.CLAUDE:
+        if dst_v == BuiltinVendor.CLAUDE:
             dst_home = box
             dst_home.mkdir(parents=True)
             writer = ClaudeCodeAdapter(claude_home=dst_home)
-        elif dst_v == Vendor.CODEX:
+        elif dst_v == BuiltinVendor.CODEX:
             dst_home = box
             dst_home.mkdir(parents=True)
             th_c = sqlite3.connect(str(dst_home / "thread_history_1.sqlite"))
@@ -729,14 +731,14 @@ def test_cas_media_store_zero_sqlite_base64_and_all_6_way_all_position_images(tm
     agy_cli_home = agy_cli_box / "antigravity"
     agy_cli_home.mkdir(parents=True)
     agy_cli_writer = AntigravityAdapter(gemini_home=agy_cli_box)
-    src_for_cli = hub.db.get_cached_session(Vendor.CLAUDE, "seed-claude-cas")
+    src_for_cli = hub.db.get_cached_session(BuiltinVendor.CLAUDE, "seed-claude-cas")
     assert src_for_cli is not None
     res_cli = agy_cli_writer.write_migrated_session(
         src_for_cli,
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id=src_for_cli.id,
-            target_vendor=Vendor.ANTIGRAVITY,
+            target_vendor=BuiltinVendor.ANTIGRAVITY,
             target_surface=TargetSurface.CLI,
             target_cwd=str(tmp_path),
         ),
@@ -761,9 +763,10 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
        unreferenced CAS images while preserving shared images referenced by active sessions.
     """
     import base64
+
     from fastapi.testclient import TestClient
-    from app.models.ir import MediaBlock
-    from app.services.hub_manager import HubManager
+
+    from app.application.hub import HubManager
 
     png_unique = base64.b64decode(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
@@ -805,15 +808,17 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
     db_path = tmp_path / "data" / "hub_lifecycle.sqlite"
     hub = HubManager(
         db_path,
-        claude_adapter=ClaudeCodeAdapter(claude_home=claude_home),
-        codex_adapter=CodexAdapter(codex_home=codex_home),
-        antigravity_adapter=AntigravityAdapter(gemini_home=agy_gem),
+        plugins=[
+            ClaudeCodeAdapter(claude_home=claude_home),
+            CodexAdapter(codex_home=codex_home),
+            AntigravityAdapter(gemini_home=agy_gem),
+        ],
     )
 
     # Also seed a cloud-synced remote-device Claude session (not on this PC's disk!)
     remote_sess = IRSession(
         id="33333333-0000-4000-8000-000000000003",
-        vendor=Vendor.CLAUDE,
+        vendor=BuiltinVendor.CLAUDE,
         title="Synced From Remote MacBook",
         device_id="macos-macbook-pro-remote99",
         created_at="2026-12-10T10:01:00Z",
@@ -833,7 +838,7 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
 
     # User deletes `f_del` inside Claude Code client, then triggers Reindex in AgentHub!
     f_del.unlink()
-    hub.reindex_all([Vendor.CLAUDE])
+    hub.reindex_all([BuiltinVendor.CLAUDE])
 
     active_after = {s.id for s in hub.search_sessions(scope="active")}
     recycle_after = hub.search_sessions(scope="recycle_bin")
@@ -848,9 +853,9 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
     # Rescue migration: migrate the deleted session out of Recycle Bin into Codex!
     rescued = hub.migrate_session(
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id="22222222-0000-4000-8000-000000000002",
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
             target_cwd=str(tmp_path),
         ),
         target_home_override=tmp_path / "rescued_codex",
@@ -858,8 +863,9 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
     assert rescued.events_migrated > 0 and rescued.media_migrated == 2
 
     # Now empty Recycle Bin via FastAPI router and verify reference-counted Media GC + Tombstone!
-    from app.api.routes import create_api_router
     from fastapi import FastAPI
+
+    from app.api.routes import create_api_router
 
     test_api = FastAPI()
     test_api.include_router(create_api_router(hub))
@@ -894,7 +900,7 @@ def test_source_deleted_recycle_bin_multi_device_guard_rescue_and_media_gc(tmp_p
     lc.execute("CREATE TABLE migration_history (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT)")
     lc.commit()
     lc.close()
-    from app.db.hub_db import HubDatabase
+    from app.infra.hub_db import HubDatabase
 
     upgraded = HubDatabase(legacy_db)
     assert upgraded.count_recycle_bin_sessions() == 0
@@ -1060,14 +1066,15 @@ def test_cursor_4th_vendor_plugin_codec_without_touching_central_code() -> None:
     an isolated `BaseVendorToolCodec` — zero edits to existing vendor codecs or `tool_translator.py`.
     """
     from typing import Any
+
     from app.models.tool_ir import CanonicalToolInput
-    from app.services.tool_translator import (
+    from app.vendors.tool_codec import BaseVendorToolCodec, collect_extra_args, resolve_against_cwd
+    from app.vendors.tool_translator import (
         emit_target_tool_call,
         normalize_source_tool_call,
         register_tool_codec,
         unregister_tool_codec,
     )
-    from app.vendors.tool_codec import BaseVendorToolCodec, collect_extra_args, resolve_against_cwd
 
     class CursorToolCodec(BaseVendorToolCodec):
         vendor = "cursor"
@@ -1136,15 +1143,15 @@ def test_cursor_4th_vendor_plugin_codec_without_touching_central_code() -> None:
         assert canon.start_line == 5 and canon.line_count == 10
 
         # CanonicalToolInput -> Claude, Codex, Antigravity
-        cl_name, cl_inp, _ = emit_target_tool_call(Vendor.CLAUDE, "read_file", cursor_raw, canonical_input=canon)
+        cl_name, cl_inp, _ = emit_target_tool_call(BuiltinVendor.CLAUDE, "read_file", cursor_raw, canonical_input=canon)
         assert cl_name == "Read"
         assert cl_inp == {"file_path": "D:/Work/CursorApp/.github/workflows/ci.yml", "offset": 5, "limit": 10}
 
-        cx_name, cx_inp, _ = emit_target_tool_call(Vendor.CODEX, "read_file", cursor_raw, canonical_input=canon)
+        cx_name, cx_inp, _ = emit_target_tool_call(BuiltinVendor.CODEX, "read_file", cursor_raw, canonical_input=canon)
         assert cx_name == "read_file"
         assert cx_inp == {"path": "D:/Work/CursorApp/.github/workflows/ci.yml", "offset": 5, "limit": 10}
 
-        ag_name, ag_inp, _ = emit_target_tool_call(Vendor.ANTIGRAVITY, "read_file", cursor_raw, canonical_input=canon)
+        ag_name, ag_inp, _ = emit_target_tool_call(BuiltinVendor.ANTIGRAVITY, "read_file", cursor_raw, canonical_input=canon)
         assert ag_name == "read_file"
         assert ag_inp == {"Path": "D:/Work/CursorApp/.github/workflows/ci.yml", "StartLine": 5, "EndLine": 14}
 
@@ -1153,7 +1160,7 @@ def test_cursor_4th_vendor_plugin_codec_without_touching_central_code() -> None:
             "cursor",
             "Read",
             {"file_path": "D:/Work/CursorApp/app.ts", "offset": 1, "limit": 30},
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
         )
         assert cur_name == "read_file"
         assert cur_inp == {
@@ -1170,7 +1177,7 @@ def test_mandatory_field_gate_drift_alert_and_raw_passthrough_fallback(tmp_path:
     and safely fall back to raw passthrough instead of emitting broken empty `{"path": ""}` calls.
     """
     from app.core.schema_tolerant import DRIFT_REGISTRY
-    from app.services.tool_translator import normalize_source_tool_call
+    from app.vendors.tool_translator import normalize_source_tool_call
 
     DRIFT_REGISTRY.clear()
 
@@ -1188,7 +1195,7 @@ def test_mandatory_field_gate_drift_alert_and_raw_passthrough_fallback(tmp_path:
     # Migrate a session containing this unmapped-param tool call to Codex AND Antigravity
     src = IRSession(
         id="claude-unmapped-param-src",
-        vendor=Vendor.CLAUDE,
+        vendor=BuiltinVendor.CLAUDE,
         title="Unmapped Tool Param Fallback Test",
         project_path="D:/Work",
         created_at="2026-12-11T02:00:00Z",
@@ -1218,9 +1225,9 @@ def test_mandatory_field_gate_drift_alert_and_raw_passthrough_fallback(tmp_path:
     res_codex = CodexAdapter(codex_home=codex_dir).write_migrated_session(
         src,
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id=src.id,
-            target_vendor=Vendor.CODEX,
+            target_vendor=BuiltinVendor.CODEX,
             target_surface=TargetSurface.CLI,
             target_cwd=str(tmp_path),
         ),
@@ -1241,9 +1248,9 @@ def test_mandatory_field_gate_drift_alert_and_raw_passthrough_fallback(tmp_path:
     res_agy = AntigravityAdapter(gemini_home=tmp_path / "agy_fallback").write_migrated_session(
         src,
         MigrationRequest(
-            source_vendor=Vendor.CLAUDE,
+            source_vendor=BuiltinVendor.CLAUDE,
             source_session_id=src.id,
-            target_vendor=Vendor.ANTIGRAVITY,
+            target_vendor=BuiltinVendor.ANTIGRAVITY,
             target_surface=TargetSurface.BOTH,
             target_cwd=str(tmp_path),
         ),

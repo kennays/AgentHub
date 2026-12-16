@@ -4,7 +4,7 @@ import type { OverviewStats } from "../../api/types";
 import { useI18n } from "../../i18n/I18nProvider";
 import { SUPPORTED_LOCALES } from "../../i18n/types";
 import { useTheme } from "../../theme/ThemeProvider";
-import { getVendorMeta } from "../../theme/vendors";
+import { getVendorMeta, useVendors } from "../../theme/vendors";
 import type { TabId } from "./navigation";
 
 export function StatusBar({
@@ -17,6 +17,7 @@ export function StatusBar({
   const { t, fmt, locale, setLocale } = useI18n();
   const { mode, toggleMode } = useTheme();
   const liveConnected = useRealtimeConnected();
+  useVendors();
 
   const cycleLocale = () => {
     const idx = SUPPORTED_LOCALES.findIndex((l) => l.id === locale);
@@ -67,7 +68,9 @@ export function StatusBar({
                             width: 5,
                             height: 5,
                             borderRadius: "50%",
-                            background: `var(--vendor-${v}, var(--vendor-other))`,
+                            background: meta.hasBuiltinThemeVars
+                              ? `var(--vendor-${v}, var(--vendor-other))`
+                              : meta.accentColor,
                           }}
                         />
                         <span>

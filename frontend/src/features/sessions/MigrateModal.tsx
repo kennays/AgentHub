@@ -13,7 +13,7 @@ import {
   VendorBadge,
 } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 
 function buildDefaultTitle(src: Vendor, dst: Vendor, rawTitle: string): string {
   return `[${getVendorMeta(src).shortName} -> ${getVendorMeta(dst).shortName}] ${rawTitle}`;
@@ -32,6 +32,7 @@ export function MigrateModal({
 }) {
   const { t, fmt } = useI18n();
   const toast = useToast();
+  const vendorIds = useVendorIds();
 
   const [targetVendor, setTargetVendor] = useState<Vendor>("claude");
   const [targetSurface, setTargetSurface] = useState<TargetSurface>("both");
@@ -44,18 +45,18 @@ export function MigrateModal({
 
   useEffect(() => {
     if (!open || !session) return;
-    const candidates = KNOWN_VENDORS.filter((v) => v !== session.vendor);
+    const candidates = vendorIds.filter((v) => v !== session.vendor);
     const first = candidates[0] || "claude";
     setTargetVendor(first);
     setTargetSurface("both");
     setCwd((session.project_path || "").replace(/\//g, "\\"));
     setCustomTitle(buildDefaultTitle(session.vendor, first, session.title));
     setResult(null);
-  }, [open, session]);
+  }, [open, session, vendorIds]);
 
   if (!session) return null;
 
-  const availableTargets = KNOWN_VENDORS.filter((v) => v !== session.vendor);
+  const availableTargets = vendorIds.filter((v) => v !== session.vendor);
 
   const handleTargetVendorChange = (nextVendor: Vendor) => {
     const prevAuto = buildDefaultTitle(session.vendor, targetVendor, session.title);

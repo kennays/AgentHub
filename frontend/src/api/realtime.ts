@@ -138,7 +138,9 @@ export const realtimeBus = new RealtimeSyncBus();
 
 export function useRealtimeEvents(handler: EventListener): void {
   const handlerRef = useRef<EventListener>(handler);
-  handlerRef.current = handler;
+  useEffect(() => {
+    handlerRef.current = handler;
+  }, [handler]);
 
   useEffect(() => {
     return realtimeBus.subscribe((ev) => handlerRef.current(ev));

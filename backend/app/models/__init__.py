@@ -12,8 +12,11 @@ from app.models.ir import (
     MigrationRequest,
     MigrationResult,
     Role,
+    SameVendorMigrationError,
+    TargetSurface,
     TokenUsage,
-    Vendor,
+    VendorId,
+    ensure_cross_vendor,
 )
 
 __all__ = [
@@ -30,6 +33,9 @@ __all__ = [
     "MigrationRequest",
     "MigrationResult",
     "Role",
+    "SameVendorMigrationError",
+    "TargetSurface",
     "TokenUsage",
-    "Vendor",
+    "VendorId",
+    "ensure_cross_vendor",
 ]

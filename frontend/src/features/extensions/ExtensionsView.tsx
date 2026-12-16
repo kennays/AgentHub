@@ -1,7 +1,13 @@
-import { useEffect, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Blocks, Lock, Plug, Plus, Server, Share2, Shield, Sparkles, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
 import { hubApi } from "../../api/client";
-import { useRealtimeEvents } from "../../api/realtime";
+import {
+  queryKeys,
+  useMcpServersQuery,
+  usePluginsQuery,
+  useSkillsQuery,
+} from "../../api/queries";
 import type { McpServerItem, PluginItem, SkillItem } from "../../api/types";
 import {
   Badge,
@@ -24,11 +30,16 @@ export function ExtensionsView() {
   const { t, fmt } = useI18n();
   const toast = useToast();
   const confirm = useConfirm();
+  const qc = useQueryClient();
 
   const [tab, setTab] = useState<ExtensionTab>("skills");
-  const [skills, setSkills] = useState<SkillItem[]>([]);
-  const [plugins, setPlugins] = useState<PluginItem[]>([]);
-  const [mcps, setMcps] = useState<McpServerItem[]>([]);
+  const skillsQuery = useSkillsQuery();
+  const pluginsQuery = usePluginsQuery();
+  const mcpsQuery = useMcpServersQuery();
+
+  const skills = skillsQuery.data || [];
+  const plugins = pluginsQuery.data || [];
+  const mcps = mcpsQuery.data || [];
 
   // Skill Modal State
   const [skillModalOpen, setSkillModalOpen] = useState(false);
@@ -38,33 +49,17 @@ export function ExtensionsView() {
   // MCP Modal State
   const [mcpModalOpen, setMcpModalOpen] = useState(false);
 
-  const reloadAll = async () => {
-    try {
-      const [skList, plList, mcpList] = await Promise.all([
-        hubApi.listSkills(),
-        hubApi.listPlugins(),
-        hubApi.listMcpServers(),
-      ]);
-      setSkills(skList);
-      setPlugins(plList);
-      setMcps(mcpList);
-    } catch (e: unknown) {
-      toast.error((e as Error).message);
-    }
-  };
-
+  const firstError = skillsQuery.error || pluginsQuery.error || mcpsQuery.error;
   useEffect(() => {
-    reloadAll();
-  }, []);
-
-  useRealtimeEvents((ev) => {
-    if (
-      ev.type === "reconnected" ||
-      (ev.type === "config.changed" && ev.payload.categories?.includes("extensions"))
-    ) {
-      reloadAll();
+    if (firstError) {
+      toast.error((firstError as Error).message);
     }
-  });
+  }, [firstError, toast]);
+
+  const reloadAll = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.extensionsRoot });
+    void qc.invalidateQueries({ queryKey: queryKeys.overview });
+  };
 
   const handleDeleteSkill = async (sk: SkillItem) => {
     const ok = await confirm({

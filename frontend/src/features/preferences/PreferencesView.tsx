@@ -1,75 +1,76 @@
-import { useEffect, useMemo, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, Globe, Loader2, Radio, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { hubApi } from "../../api/client";
-import { useRealtimeEvents } from "../../api/realtime";
+import { queryKeys, usePreferencesQuery } from "../../api/queries";
 import type { Vendor, VendorPreferences } from "../../api/types";
 import { Button, useToast, VendorTargetPicker } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 import { VendorPreferenceCard } from "./VendorPreferenceCard";
+
+function extractDiskInstr(data: Record<Vendor, VendorPreferences>, vendorIds: Vendor[]): string {
+  for (const v of vendorIds) {
+    const content = data[v]?.instructions_content;
+    if (content) return content;
+  }
+  for (const pref of Object.values(data)) {
+    if (pref?.instructions_content) return pref.instructions_content;
+  }
+  return "";
+}
 
 export function PreferencesView() {
   const { t, fmt } = useI18n();
   const toast = useToast();
+  const qc = useQueryClient();
+  const vendorIds = useVendorIds();
 
-  const [prefs, setPrefs] = useState<Record<Vendor, VendorPreferences> | null>(null);
+  const prefsQuery = usePreferencesQuery();
+  const prefs = prefsQuery.data || null;
+
   const [globalInstr, setGlobalInstr] = useState<string>("");
   const [baselineInstr, setBaselineInstr] = useState<string>("");
   const [externalInstr, setExternalInstr] = useState<string | null>(null);
-  const [targets, setTargets] = useState<Vendor[]>([...KNOWN_VENDORS]);
+  const [targets, setTargets] = useState<Vendor[]>(() => [...vendorIds]);
   const [broadcasting, setBroadcasting] = useState<boolean>(false);
+  const initializedRef = useRef<boolean>(false);
 
   const isInstrDirty = globalInstr !== baselineInstr;
 
-  const extractDiskInstr = (data: Record<Vendor, VendorPreferences>): string =>
-    data.codex?.instructions_content ||
-    data.claude?.instructions_content ||
-    data.antigravity?.instructions_content ||
-    "";
+  useEffect(() => {
+    if (prefsQuery.error) {
+      toast.error((prefsQuery.error as Error).message);
+    }
+  }, [prefsQuery.error, toast]);
 
-  const reload = async () => {
-    try {
-      const data = await hubApi.getPreferences();
-      setPrefs(data);
-      const diskInstr = extractDiskInstr(data);
+  useEffect(() => {
+    if (!prefsQuery.data) return;
+    const diskInstr = extractDiskInstr(prefsQuery.data, vendorIds);
+    if (!initializedRef.current) {
+      initializedRef.current = true;
       setGlobalInstr(diskInstr);
       setBaselineInstr(diskInstr);
       setExternalInstr(null);
-    } catch (e: unknown) {
-      toast.error((e as Error).message);
-    }
-  };
-
-  useEffect(() => {
-    reload();
-  }, []);
-
-  useRealtimeEvents((ev) => {
-    if (
-      ev.type !== "reconnected" &&
-      !(ev.type === "config.changed" && ev.payload.categories?.includes("preferences"))
-    ) {
       return;
     }
-    hubApi
-      .getPreferences()
-      .then((data) => {
-        setPrefs(data);
-        const diskInstr = extractDiskInstr(data);
-        if (diskInstr !== baselineInstr) {
-          if (!isInstrDirty || diskInstr === globalInstr) {
-            setGlobalInstr(diskInstr);
-            setBaselineInstr(diskInstr);
-            setExternalInstr(null);
-          } else {
-            setExternalInstr(diskInstr);
-          }
-        }
-      })
-      .catch(() => {});
-  });
+    if (diskInstr !== baselineInstr) {
+      if (!isInstrDirty || diskInstr === globalInstr) {
+        setGlobalInstr(diskInstr);
+        setBaselineInstr(diskInstr);
+        setExternalInstr(null);
+      } else {
+        setExternalInstr(diskInstr);
+      }
+    }
+  }, [prefsQuery.data, vendorIds, baselineInstr, isInstrDirty, globalInstr]);
 
   const byteCount = useMemo(() => new TextEncoder().encode(globalInstr).length, [globalInstr]);
+
+  const reload = () => {
+    void qc.invalidateQueries({ queryKey: queryKeys.preferences });
+    void qc.invalidateQueries({ queryKey: queryKeys.memoriesRoot });
+  };
 
   const handleBroadcast = async () => {
     if (targets.length === 0) {
@@ -79,12 +80,14 @@ export function PreferencesView() {
     setBroadcasting(true);
     try {
       await hubApi.broadcastInstructions(globalInstr, targets);
+      setBaselineInstr(globalInstr);
+      setExternalInstr(null);
       toast.success(
         fmt(t.preferences.broadcast.successToast, {
           vendors: targets.map((v) => getVendorMeta(v).name).join(", "),
         }),
       );
-      await reload();
+      reload();
     } catch (e: unknown) {
       toast.error((e as Error).message);
     } finally {
@@ -185,7 +188,7 @@ export function PreferencesView() {
 
           {/* Per-Vendor Preferences Grid */}
           <div className="ah-card-grid">
-            {KNOWN_VENDORS.map((v) => {
+            {vendorIds.map((v) => {
               const p = prefs[v];
               if (!p) return null;
               return <VendorPreferenceCard key={v} pref={p} onSaved={reload} />;

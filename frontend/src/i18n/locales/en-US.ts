@@ -15,7 +15,7 @@ export const enUS: TranslationSchema = {
     actions: {
       reindex: "Rescan Local Sessions",
       reindexing: "Indexing local sessions...",
-      reindexDone: "Indexed: Codex {codex} · Claude {claude} · Antigravity {antigravity}",
+      reindexDone: "Indexed: {summary}",
       reindexFailed: "Indexing failed: {error}",
       appearance: "Appearance & Density",
       language: "Interface Language",

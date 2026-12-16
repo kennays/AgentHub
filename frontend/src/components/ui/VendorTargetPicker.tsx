@@ -1,16 +1,19 @@
 import { Check } from "lucide-react";
 import type { Vendor } from "../../api/types";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 
 export function VendorTargetPicker({
   selected,
   onChange,
-  vendors = KNOWN_VENDORS,
+  vendors,
 }: {
   selected: Vendor[];
   onChange: (next: Vendor[]) => void;
   vendors?: Vendor[];
 }) {
+  const registeredIds = useVendorIds();
+  const effectiveVendors = vendors || registeredIds;
+
   const toggle = (v: Vendor) => {
     if (selected.includes(v)) {
       onChange(selected.filter((item) => item !== v));
@@ -21,7 +24,7 @@ export function VendorTargetPicker({
 
   return (
     <div className="ui-vendor-picker">
-      {vendors.map((v) => {
+      {effectiveVendors.map((v) => {
         const active = selected.includes(v);
         const meta = getVendorMeta(v);
         return (
@@ -31,8 +34,23 @@ export function VendorTargetPicker({
             className={`ui-vendor-pick-chip ${active ? "is-selected" : ""}`}
             onClick={() => toggle(v)}
           >
-            <span className={`ui-vbadge ${meta.badgeClass}`} style={{ padding: "0 6px" }}>
-              <span className="ui-vbadge-dot" />
+            <span
+              className={`ui-vbadge ${meta.badgeClass}`}
+              style={
+                meta.hasBuiltinThemeVars
+                  ? { padding: "0 6px" }
+                  : {
+                      padding: "0 6px",
+                      color: meta.accentColor,
+                      borderColor: `${meta.accentColor}4d`,
+                      backgroundColor: `${meta.accentColor}1f`,
+                    }
+              }
+            >
+              <span
+                className="ui-vbadge-dot"
+                style={meta.hasBuiltinThemeVars ? undefined : { background: meta.accentColor }}
+              />
               {meta.shortName}
             </span>
             {meta.instructionsFile && (

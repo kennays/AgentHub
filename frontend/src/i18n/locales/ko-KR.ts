@@ -15,7 +15,7 @@ export const koKR: TranslationSchema = {
     actions: {
       reindex: "로컬 세션 다시 스캔",
       reindexing: "인덱싱 진행 중...",
-      reindexDone: "스캔 완료: Codex {codex} · Claude {claude} · Antigravity {antigravity}",
+      reindexDone: "스캔 완료: {summary}",
       reindexFailed: "스캔 실패: {error}",
       appearance: "테마 및 정보 밀도",
       language: "인터페이스 언어",

@@ -8,6 +8,7 @@ while preserving raw `tool_input` losslessly on `IREvent`.
 from __future__ import annotations
 
 from typing import Any
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.schema_tolerant import DRIFT_REGISTRY

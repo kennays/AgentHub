@@ -2,7 +2,7 @@ import { Lock, Plus } from "lucide-react";
 import type { MemoryItem } from "../../api/types";
 import { Badge, Button, SearchInput, SegmentedControl, VendorBadge } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { getVendorMeta, KNOWN_VENDORS } from "../../theme/vendors";
+import { getVendorMeta, useVendorIds } from "../../theme/vendors";
 
 export function MemorySidebar({
   vendor,
@@ -24,10 +24,11 @@ export function MemorySidebar({
   onOpenCreate: () => void;
 }) {
   const { t, formatBytes, normalizeProjectLabel } = useI18n();
+  const vendorIds = useVendorIds();
 
   const vendorOptions = [
     { value: "all", label: t.common.all },
-    ...KNOWN_VENDORS.map((v) => ({ value: v, label: getVendorMeta(v).shortName })),
+    ...vendorIds.map((v) => ({ value: v, label: getVendorMeta(v).shortName })),
   ];
 
   return (

@@ -11,10 +11,12 @@ from __future__ import annotations
 import argparse
 import atexit
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 from pathlib import Path
@@ -96,6 +98,9 @@ def main() -> None:
     shared_env = dict(os.environ)
     shared_env["PYTHONPATH"] = str(BACKEND_DIR)
     shared_env["PYTHONUNBUFFERED"] = "1"
+    api_token = shared_env.get("AGENTHUB_API_TOKEN", "").strip() or secrets.token_urlsafe(24)
+    shared_env["AGENTHUB_API_TOKEN"] = api_token
+    shared_env["AGENTHUB_ALLOWED_ORIGINS"] = f"{vite_origin},http://localhost:{frontend_port}"
     node_parent = str(Path(tc.node_exe).resolve().parent)
     if node_parent not in shared_env.get("PATH", ""):
         shared_env["PATH"] = f"{node_parent}{os.pathsep}{shared_env.get('PATH', '')}"
@@ -168,6 +173,11 @@ def main() -> None:
             with urllib.request.urlopen(f"{vite_origin}/api/overview", timeout=3.0) as resp:
                 body = resp.read().decode("utf-8")
                 assert resp.status == 200 and "total_sessions" in body
+            try:
+                urllib.request.urlopen(f"{api_origin}/api/overview", timeout=3.0)
+                raise AssertionError("Direct unauthenticated backend API request should have been rejected with 401")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 401, f"Expected 401 on unauthenticated request, got {exc.code}"
             with urllib.request.urlopen(f"{vite_origin}/@vite/client", timeout=3.0) as resp:
                 vite_client_js = resp.read().decode("utf-8")
                 assert resp.status == 200 and "createHotContext" in vite_client_js

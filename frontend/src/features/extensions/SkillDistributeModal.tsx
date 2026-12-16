@@ -4,7 +4,7 @@ import { hubApi } from "../../api/client";
 import type { Vendor } from "../../api/types";
 import { Button, Modal, useToast, VendorTargetPicker } from "../../components/ui";
 import { useI18n } from "../../i18n/I18nProvider";
-import { KNOWN_VENDORS } from "../../theme/vendors";
+import { useVendorIds } from "../../theme/vendors";
 
 export function SkillDistributeModal({
   open,
@@ -21,18 +21,19 @@ export function SkillDistributeModal({
 }) {
   const { t } = useI18n();
   const toast = useToast();
+  const vendorIds = useVendorIds();
 
   const [name, setName] = useState(initialName);
   const [content, setContent] = useState(initialContent);
-  const [targets, setTargets] = useState<Vendor[]>([...KNOWN_VENDORS]);
+  const [targets, setTargets] = useState<Vendor[]>(() => [...vendorIds]);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
     setName(initialName);
     setContent(initialContent || t.extensions.skillModal.defaultTemplate);
-    setTargets([...KNOWN_VENDORS]);
-  }, [open, initialName, initialContent, t.extensions.skillModal.defaultTemplate]);
+    setTargets([...vendorIds]);
+  }, [open, initialName, initialContent, t.extensions.skillModal.defaultTemplate, vendorIds]);
 
   const handleSubmit = async () => {
     if (!name.trim() || targets.length === 0) {

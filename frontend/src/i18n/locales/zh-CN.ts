@@ -13,7 +13,7 @@ export const zhCN = {
     actions: {
       reindex: "重新扫描本地会话",
       reindexing: "正在扫描索引...",
-      reindexDone: "扫描完成：Codex {codex} · Claude {claude} · Antigravity {antigravity}",
+      reindexDone: "扫描完成：{summary}",
       reindexFailed: "扫描失败：{error}",
       appearance: "界面外观与密度",
       language: "界面语言",
